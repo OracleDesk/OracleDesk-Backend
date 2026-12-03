@@ -34,6 +34,7 @@ import {
 import { config } from '../config';
 import { TREASURY_CAP_ERRORS } from './treasury-budget.service';
 import { ChainError } from './stellar/errors';
+import { checkFillDiscrepancies, resolveAgentTradeFill } from './agent-fill.service';
 
 // ─── Risk constants ───
 const MAX_CORRELATED_EXPOSURE  = 0.05;   // 5% total correlated exposure
@@ -67,8 +68,7 @@ export { calculateKellySize } from './kelly';
  */
 export async function applyBuySuccess(
   tradeId: string,
-  fill: { sharesOut: bigint; collateralIn: bigint; feeRaw: bigint; txHash: string | null; innerTxHash: string | null },
-  db: Prisma.TransactionClient | typeof prisma = prisma,
+  fill: { sharesOut: bigint; collateralIn: bigint; feeRaw: bigint; txHash: string | null; innerTxHash: string | null; traceId?: string | null },
 ): Promise<void> {
   const trade = await db.trade.findUnique({ where: { id: tradeId }, select: { id: true, marketId: true, direction: true, amount: true } });
   if (!trade) return;
@@ -86,6 +86,10 @@ export async function applyBuySuccess(
       collateralRaw: bigintToDecimalString(fill.collateralIn),
       sharesRaw: bigintToDecimalString(fill.sharesOut),
       feeRaw: bigintToDecimalString(fill.feeRaw),
+      ...(fill.reserveYesRaw != null ? { reserveYesRaw: bigintToDecimalString(fill.reserveYesRaw) } : {}),
+      ...(fill.reserveNoRaw != null ? { reserveNoRaw: bigintToDecimalString(fill.reserveNoRaw) } : {}),
+      ...(fill.fillLedger != null ? { fillLedger: fill.fillLedger } : {}),
+      ...(fill.fillMismatch != null ? { fillMismatch: fill.fillMismatch as Prisma.InputJsonValue } : {}),
       ...(fillPriceBps === null ? {} : { fillPriceBps }),
     },
   });
@@ -107,6 +111,7 @@ export async function applyBuySuccess(
         entryPriceBps: fillPriceBps,
         costBasisRaw: bigintToDecimalString(fill.collateralIn),
         feesPaidRaw: bigintToDecimalString(fill.feeRaw),
+        entryTraceId: fill.traceId ?? null,
       },
     });
     if (trade.traceId) {
@@ -116,6 +121,9 @@ export async function applyBuySuccess(
     }
   } catch (err) {
     if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')) throw err;
+    if (fill.traceId) {
+      await prisma.position.updateMany({ where: { tradeId, entryTraceId: null }, data: { entryTraceId: fill.traceId } });
+    }
   }
 }
 
@@ -150,18 +158,15 @@ export async function handleTradeBuyOutcome(
     return;
   }
 
-  const args = (row.args ?? {}) as { collateral_in?: string; feeRaw?: string };
-  await applyBuySuccess(
-    tradeId,
-    {
-      sharesOut: BigInt(String(outcome.value ?? '0')),
-      collateralIn: BigInt(args.collateral_in ?? '0'),
-      feeRaw: BigInt(args.feeRaw ?? '0'),
-      txHash: outcome.txHash ?? null,
-      innerTxHash: row.hash,
-    },
-    ctx.tx,
-  );
+  const args = (row.args ?? {}) as { collateral_in?: string; feeRaw?: string; traceId?: string };
+  await applyBuySuccess(tradeId, {
+    sharesOut: eventFill ? eventFill.shares : (simulatedShares ?? 0n),
+    collateralIn: eventFill ? eventFill.collateral : (requestedCollateral ?? 0n),
+    feeRaw: eventFill ? eventFill.fee : BigInt(args.feeRaw ?? '0'),
+    txHash: outcome.txHash ?? row.landedHash ?? null,
+    innerTxHash: row.hash,
+    traceId: args.traceId ?? null,
+  });
 }
 
 registerHandler('trade.buy', handleTradeBuyOutcome);
@@ -196,6 +201,19 @@ export async function executeTrade(payload: TradePayload): Promise<{
 
   if (!market) {
     throw new AppError(404, 'MARKET_NOT_FOUND', 'Market not found');
+  }
+
+  if (market.status !== 'ACTIVE' || market.expiryTimestamp <= new Date()) {
+    throw new AppError(409, 'MARKET_NOT_TRADABLE', 'This market is closed or no longer active');
+  }
+  if (market.onChainMarketId !== null) {
+    const pendingResolution = await prisma.disputeReview.findFirst({
+      where: { onChainMarketId: market.onChainMarketId, resolvedAs: null },
+      select: { id: true },
+    });
+    if (pendingResolution) {
+      throw new AppError(409, 'MARKET_RESOLUTION_PENDING', 'Trading is paused while this market resolution is proposed or disputed');
+    }
   }
 
   // Check existing exposure for this market
@@ -384,15 +402,13 @@ export async function executeTrade(payload: TradePayload): Promise<{
     return { trade: { ...trade, status: 'CANCELLED' }, position: null };
   }
 
-  // ── Step 4: Read back the confirmed buy (#290) ──
-  // The trade.buy outbox completion handler already committed Trade -> EXECUTED
-  // and Position inside the outbox transaction before agentBuy resolved.
-  // Only fall back to applyBuySuccess when an injected test override bypassed
-  // the outbox (no outboxId).
-  const { sharesOut, collateralIn, feeRaw, outboxId } = fill!;
-  if (!outboxId) {
-    await applyBuySuccess(trade.id, { sharesOut, collateralIn, feeRaw, txHash, innerTxHash: txHash });
-  }
+  // ── Step 4: Apply the confirmed buy (idempotent, shared with recovery) ──
+  // #35: the trade.buy completion handler normally applied this before
+  // agentBuy resolved; applyBuySuccess is guarded (PENDING CAS, unique
+  // tradeId), so this direct call is a no-op when it did and the single
+  // writer when it could not run (e.g. injected chain deps).
+  const { sharesOut, collateralIn, feeRaw } = fill!;
+  await applyBuySuccess(trade.id, { sharesOut, collateralIn, feeRaw, txHash, innerTxHash: txHash, traceId: payload.traceId });
   const updatedTrade = await prisma.trade.findUnique({ where: { id: trade.id } });
   const position = await prisma.position.findUnique({ where: { tradeId: trade.id } });
   if (!updatedTrade || updatedTrade.status !== 'EXECUTED' || !position) {
@@ -613,6 +629,7 @@ async function submitTradeTransaction(
       market_id: market.onChainMarketId!.toString(),
       collateral_in: collateralIn.toString(),
       feeRaw: feeRaw.toString(),
+      ...(payload.traceId ? { traceId: payload.traceId } : {}),
       ...(attemptId ? { attemptId } : {}),
       ...(rebuildCount ? { rebuildCount } : {}),
     },
