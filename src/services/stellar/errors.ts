@@ -1,15 +1,5 @@
-import { Errors as MarketCoreErrors } from '../../generated/market-core';
-import { Errors as TreasuryErrors } from '../../generated/treasury';
-import { Errors as ResolverErrors } from '../../generated/resolver';
-import { Errors as ReasoningRegistryErrors } from '../../generated/reasoning-registry';
+import { decodeChainError, ERROR_TABLES } from './error-decode';
 import { AppError } from '../../middlewares/error.middleware';
-
-const TABLES: Record<string, Record<number, { message: string }>> = {
-  marketCore: MarketCoreErrors,
-  treasury: TreasuryErrors,
-  resolver: ResolverErrors,
-  reasoningRegistry: ReasoningRegistryErrors,
-};
 
 /**
  * Name of a contract error, e.g. "SlippageExceeded".
@@ -19,17 +9,18 @@ const TABLES: Record<string, Record<number, { message: string }>> = {
  * #N)" code in the simulation/host error text, looked up in the binding's
  * `Errors` table.
  */
-export function contractErrorName(contract: keyof typeof TABLES, err: unknown, hostErrorText?: string): string | null {
-  const text = [hostErrorText ?? '', err instanceof Error ? err.message : String(err)].join(' ');
-  const match = text.match(/Error\(Contract, #(\d+)\)/);
-  if (match) {
-    const known = TABLES[contract]?.[Number(match[1])]?.message;
-    if (known) return known;
-    import('./spec-monitor')
-      .then((m) => m.requestSpecCheck(`unknown_contract_error:${String(contract)}:${match[1]}`))
-      .catch(() => undefined);
-    return `ContractError${match[1]}`;
+export function contractErrorName(contract: keyof typeof ERROR_TABLES, err: unknown, hostErrorText?: string): string | null {
+  const d = decodeChainError({ err, hostErrorText }, { contract });
+  if (d?.kind === 'contract') {
+    if (d.name) return d.name;
+    if (d.contract !== null) {
+      import('./spec-monitor')
+        .then((m) => m.requestSpecCheck(`unknown_contract_error:${String(d.contract)}:${d.code}`))
+        .catch(() => undefined);
+    }
+    return `ContractError${d.code}`;
   }
+  if (d?.kind === 'archived') return 'Archived';
   if (err && typeof err === 'object' && 'error' in err) {
     const inner = (err as { error?: { message?: string } }).error;
     if (inner?.message) return inner.message;

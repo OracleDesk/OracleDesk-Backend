@@ -71,6 +71,16 @@ export async function handleMarketCreateOutcome(
   const onChainMarketId = BigInt(String(outcome.value ?? '0'));
   const existing = await ctx.tx.market.findUnique({ where: { id: marketId }, select: { onChainMarketId: true } });
   if (!existing) return;
+  // #454: the seed moved when the creation landed, so window the daily share by the ledger close time
+  // (GetTransactionResponse.createdAt is unix seconds), never by the host clock when the response is present.
+  const closeSecs = Number((outcome.confirmedTx as { createdAt?: number | string } | undefined)?.createdAt);
+  if (!Number.isFinite(closeSecs)) {
+    logger.warn({ marketId, outboxId: row.id }, 'market.create outcome has no ledger close time; seededAt uses the host clock');
+  }
+  await ctx.tx.market.updateMany({
+    where: { id: marketId, seededAt: null },
+    data: { seededAt: Number.isFinite(closeSecs) ? new Date(closeSecs * 1000) : new Date() },
+  });
   if (existing.onChainMarketId != null) {
     if (existing.onChainMarketId !== onChainMarketId) {
       logger.error(
@@ -187,12 +197,22 @@ export async function readSeedBudget(now: Date) {
 
   const [unresolved, seededInWindow] = await Promise.all([
     prisma.market.findMany({
-      where: { status: { in: ['ACTIVE', 'PENDING', 'RESOLVING'] }, seedAmountRaw: { not: null } },
+      where: {
+        status: { in: ['ACTIVE', 'PENDING', 'RESOLVING'] },
+        seedAmountRaw: { not: null },
+        // Simulated (dry-run) and released seeds never left the treasury (#452); legacy rows have a null state.
+        OR: [{ seedState: null }, { seedState: { in: ['RESERVED', 'COMMITTED'] } }],
+      },
       select: { seedAmountRaw: true },
     }),
     windowLive
       ? prisma.market.findMany({
-          where: { onChainMarketId: { not: null }, seedAmountRaw: { not: null }, createdAt: { gte: windowStart } },
+          where: {
+            onChainMarketId: { not: null },
+            seedAmountRaw: { not: null },
+            // Ledger-time window (#454); rows linked by discovery before seededAt existed fall back to createdAt.
+            OR: [{ seededAt: { gte: windowStart } }, { seededAt: null, createdAt: { gte: windowStart } }],
+          },
           select: { seedAmountRaw: true },
         })
       : Promise.resolve([]),
@@ -322,10 +342,18 @@ export async function submitMarketCreation(
       questionHash: pinned.hash,
       metaUri: `ipfs://${pinned.cid}`,
       seedAmountRaw: seedRaw.toString(),
+      seedState: config.CHAIN_EXECUTION_MODE === 'dry-run' ? 'SIMULATED' : 'RESERVED',
     },
   });
 
   if (updated.count === 0) {
+    // A seed simulated in dry-run is a real in-flight seed once a live attempt reuses it (#452).
+    if (config.CHAIN_EXECUTION_MODE !== 'dry-run') {
+      await prisma.market.updateMany({
+        where: { id: market.id, onChainMarketId: null, seedState: 'SIMULATED' },
+        data: { seedState: 'RESERVED' },
+      });
+    }
     // Another worker persisted first: re-read the row
     const fresh = await prisma.market.findUnique({ where: { id: market.id } });
     if (!fresh) {
