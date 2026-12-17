@@ -362,6 +362,8 @@ export const envObjectSchema = z
     // dry-run: every write is built and simulated, never signed or sent.
     // live: writes are signed with AGENT_SECRET_KEY and submitted (testnet only).
     CHAIN_EXECUTION_MODE: z.enum(['dry-run', 'live']).default('dry-run'),
+    // Admin mutations (#453): warn logs a missing Idempotency-Key, require answers 400 IDEMPOTENCY_KEY_REQUIRED.
+    ADMIN_IDEMPOTENCY_MODE: z.enum(['warn', 'require']).default('warn'),
     AGENT_SECRET_KEY: optionalString,
     // Optional per-scope identities. When unset, the shared agent remains the
     // safe backwards-compatible fallback.
