@@ -23,6 +23,7 @@ import { CONTRACTS } from '../config/contracts';
 import { logger } from '../lib/logger';
 import { agentClients, agentKeypair, agentSigner, signerFor, readClients } from './stellar/clients';
 import { ChainError, ChainPendingError, TransactionError, contractErrorName, ArchivedEntryError } from './stellar/errors';
+import { decodeChainError, isArchived, isContractError } from './stellar/error-decode';
 import {
   parseReturnValue,
   prismaOutboxStore,
@@ -164,7 +165,7 @@ export function chainCacheStats() {
 export function simulatedValue<T>(contract: ContractKey, method: string, tx: AssembledTransaction<unknown>): T {
   const sim = tx.simulation as { error?: string } | undefined;
   const hostError = typeof sim?.error === 'string' ? sim.error : undefined;
-  if (hostError && /archived|restore/i.test(hostError)) {
+  if (isArchived(decodeChainError({ simulation: tx.simulation, hostErrorText: hostError }, { contract }))) {
     throw new ArchivedEntryError(`Simulation failed due to archived state: ${hostError}`, { method });
   }
 
@@ -173,20 +174,22 @@ export function simulatedValue<T>(contract: ContractKey, method: string, tx: Ass
     raw = tx.result;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/archived|restore/i.test(msg)) {
+    const decoded = decodeChainError({ err, simulation: tx.simulation, hostErrorText: hostError }, { contract });
+    if (isArchived(decoded)) {
       throw new ArchivedEntryError(`Simulation failed due to archived state: ${msg}`, { method });
     }
-    throw new ChainError(`${method} simulation failed`, contractErrorName(contract, err, hostError), { method });
+    throw new ChainError(`${method} simulation failed`, contractErrorName(contract, err, hostError), { method, decoded });
   }
 
   if (raw && typeof raw === 'object' && 'isOk' in raw && typeof (raw as { isOk: unknown }).isOk === 'function') {
     const result = raw as { isOk(): boolean; unwrap(): T };
     if (!result.isOk()) {
       const name = contractErrorName(contract, raw, hostError);
-      if (name && /archived|restore/i.test(name)) {
+      const decoded = decodeChainError({ err: raw, simulation: tx.simulation, hostErrorText: hostError }, { contract });
+      if (isArchived(decoded)) {
         throw new ArchivedEntryError(`Contract entry is archived: ${name}`, { method, contractError: name });
       }
-      throw new ChainError(`${method} failed: ${name ?? 'contract error'}`, name, { method });
+      throw new ChainError(`${method} failed: ${name ?? 'contract error'}`, name, { method, decoded });
     }
     return result.unwrap();
   }
@@ -207,11 +210,13 @@ async function readTx<T>(
         tx = await call();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/archived|restore/i.test(msg)) {
+        const decoded = decodeChainError({ err }, { contract });
+        if (isArchived(decoded)) {
           throw new ArchivedEntryError(`Simulation failed due to archived state: ${msg}`, { method });
         }
         throw new ChainError(`${method} read failed`, contractErrorName(contract, err), {
           method,
+          decoded,
           cause: msg,
         });
       }
@@ -1239,12 +1244,9 @@ export const getOnChainTraceOrNull = async (traceId: bigint, signal?: AbortSigna
   try {
     return await getOnChainTrace(traceId, signal);
   } catch (err: any) {
-    if (
-      err instanceof ChainError &&
-      (err.contractError === 'TraceNotFound' ||
-        err.message.includes('TraceNotFound') ||
-        err.message.includes('#5'))
-    ) {
+    // Only the registry's own TraceNotFound code (5) means "no such trace"; text matching
+    // also matched #50, #51 and unrelated messages.
+    if (err instanceof ChainError && isContractError(err.details?.decoded as never, 'reasoningRegistry', 'TraceNotFound')) {
       return null;
     }
     throw err;
