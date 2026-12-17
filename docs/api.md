@@ -1948,6 +1948,13 @@ user's sockets on every instance through the socket.io Redis Streams adapter
 `EVENT_BUS_ENABLED=false` there is no adapter and an event reaches only sockets
 connected to the instance that emitted it.
 
+**Split process roles.** With `PROCESS_ROLE=worker` or `indexer` there are no
+sockets in the process; it publishes private events to the same adapter stream
+and the `api` pod holding the user's socket delivers them. This needs
+`EVENT_BUS_ENABLED=true`. Delivery is best-effort: nothing is stored, so a user
+who is offline does not receive the event later. Private events never go on the
+public event bus.
+
 ### Private events
 
 Sent only to the owner's room, never broadcast, and never contain another
@@ -1985,6 +1992,13 @@ confirmed copy trade references the position's entry trace.
 
 ```json
 { "exitTraceId": "uuid", "positionId": "uuid", "marketId": "uuid", "reason": "STOP_LOSS" }
+```
+
+#### `PREMIUM_DEVICE_EVICTED`
+When a premium session device is revoked. `label` may be null.
+
+```json
+{ "deviceId": "string", "label": "string | null" }
 ```
 
 ### Public events

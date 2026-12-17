@@ -41,7 +41,12 @@ import {
   recordSocketRejection,
 } from './lib/socket-limits';
 import { SocketThrottle, attachSlowConsumerGuard } from './lib/socket-throttle';
-import { createSocketStreamAdapter, startSocketStreamMonitor, type SocketStreamMonitor } from './lib/socket-stream';
+import {
+  createEmitOnlyServer,
+  createSocketStreamAdapter,
+  startSocketStreamMonitor,
+  type SocketStreamMonitor,
+} from './lib/socket-stream';
 import { planForRole, startProbeServer } from './lib/process-role';
 
 let stopEventListener: (() => void) | null = null;
@@ -307,6 +312,13 @@ async function bootstrap(): Promise<void> {
         `OracleDesk backend running on port ${config.PORT}`,
       );
     });
+  }
+
+  // Worker and indexer roles serve no sockets but produce private events (#479).
+  if (!rolePlan.startHttpAndSockets && config.EVENT_BUS_ENABLED) {
+    const emitter = createEmitOnlyServer();
+    setRealtime(emitter.io);
+    closeStreamAdapter = emitter.close;
   }
 
   // 3. Index Stellar events (resumes from the stored ledger cursor). The
