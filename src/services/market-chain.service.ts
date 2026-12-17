@@ -71,6 +71,16 @@ export async function handleMarketCreateOutcome(
   const onChainMarketId = BigInt(String(outcome.value ?? '0'));
   const existing = await ctx.tx.market.findUnique({ where: { id: marketId }, select: { onChainMarketId: true } });
   if (!existing) return;
+  // #454: the seed moved when the creation landed, so window the daily share by the ledger close time
+  // (GetTransactionResponse.createdAt is unix seconds), never by the host clock when the response is present.
+  const closeSecs = Number((outcome.confirmedTx as { createdAt?: number | string } | undefined)?.createdAt);
+  if (!Number.isFinite(closeSecs)) {
+    logger.warn({ marketId, outboxId: row.id }, 'market.create outcome has no ledger close time; seededAt uses the host clock');
+  }
+  await ctx.tx.market.updateMany({
+    where: { id: marketId, seededAt: null },
+    data: { seededAt: Number.isFinite(closeSecs) ? new Date(closeSecs * 1000) : new Date() },
+  });
   if (existing.onChainMarketId != null) {
     if (existing.onChainMarketId !== onChainMarketId) {
       logger.error(
@@ -197,7 +207,12 @@ export async function readSeedBudget(now: Date) {
     }),
     windowLive
       ? prisma.market.findMany({
-          where: { onChainMarketId: { not: null }, seedAmountRaw: { not: null }, createdAt: { gte: windowStart } },
+          where: {
+            onChainMarketId: { not: null },
+            seedAmountRaw: { not: null },
+            // Ledger-time window (#454); rows linked by discovery before seededAt existed fall back to createdAt.
+            OR: [{ seededAt: { gte: windowStart } }, { seededAt: null, createdAt: { gte: windowStart } }],
+          },
           select: { seedAmountRaw: true },
         })
       : Promise.resolve([]),

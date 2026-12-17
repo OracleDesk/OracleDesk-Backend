@@ -238,6 +238,8 @@ model Market {
   /// Null for legacy rows; see SeedState.
   seedState          SeedState?
   seedReleasedAt     DateTime?          @db.Timestamptz(3)
+  /// Ledger close time of the creation transaction that moved the seed (#454); null until it lands.
+  seededAt           DateTime?          @db.Timestamptz(3)
   /// CHECK: markets_question_hash_format (questionHash IS NULL OR 64 hex chars)
   /// sha256 (hex) of the canonical question JSON pinned at metaUri.
   questionHash       String?

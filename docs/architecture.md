@@ -172,6 +172,7 @@ To allow concurrent writes by autonomous agent workers without sequence collisio
    - Enforces pin reuse: if `market.questionHash` and `market.metaUri` are already populated, reuses them (`reusedPin: true`) without invoking IPFS pinning or transport.
    - If not yet pinned, pins the canonical JSON document to IPFS once (`ipfs://${cid}`) and persists `questionHash`, `metaUri`, `resolutionHash`, `resolutionSpec`, and `seedAmountRaw` using an atomic conditional update (`where: { id, questionHash: null }`). If a concurrent worker persisted first, the row is re-read and verified.
    - Reuses any stored `seedAmountRaw` across retries so `readSeedBudget` accounting invariants are strictly preserved.
+   - Seed accounting: `seedState` (`RESERVED` → `COMMITTED`, or `SIMULATED` in dry-run) keeps simulated seeds out of the unresolved-seed cap, and `seededAt` records the ledger close time of the landed creation. The daily market-maker share is windowed by `seededAt >= DailyUsage.day_start` (the treasury's own window), falling back to `createdAt` only for rows linked before `seededAt` existed.
    - Persistence occurs in both live and dry-run modes, ensuring dry-run markets commit to verifiable hashes.
 
 2. **Phase 2: Chain Submission (`submitMarketCreation`)**:
