@@ -1307,6 +1307,15 @@ export const treasuryAvailableCapitalCached = async (
   );
 };
 
+/** Cash held by the treasury and the part owed to queued withdrawals (#478). */
+const treasuryLiquidAndQueueImpl = async (signal?: AbortSignal) => {
+  const [liquidRaw, queueReservedRaw] = await Promise.all([
+    read<bigint>('treasury', 'liquid_capital', async () => readClients.treasury().liquid_capital(), signal),
+    read<bigint>('treasury', 'queue_reserved', async () => readClients.treasury().queue_reserved(), signal),
+  ]);
+  return { liquidRaw, queueReservedRaw };
+};
+
 const treasuryRiskConfigImpl = (signal?: AbortSignal) =>
   read<RiskConfig>('treasury', 'get_config', async () => readClients.treasury().get_config(), signal);
 
@@ -1455,6 +1464,7 @@ const IMPLS = {
   quoteBuy: quoteBuyImpl,
   quoteSell: quoteSellImpl,
   treasuryAvailableCapital: treasuryAvailableCapitalImpl,
+  treasuryLiquidAndQueue: treasuryLiquidAndQueueImpl,
   treasuryRiskConfig: treasuryRiskConfigImpl,
   treasuryDailyUsage: treasuryDailyUsageImpl,
   agentCreateMarket: agentCreateMarketImpl,
@@ -1488,6 +1498,7 @@ export const getPrice = overridable('getPrice');
 export const quoteBuy = overridable('quoteBuy');
 export const quoteSell = overridable('quoteSell');
 export const treasuryAvailableCapital = overridable('treasuryAvailableCapital');
+export const treasuryLiquidAndQueue = overridable('treasuryLiquidAndQueue');
 export const treasuryRiskConfig = overridable('treasuryRiskConfig');
 export const treasuryDailyUsage = overridable('treasuryDailyUsage');
 export const agentCreateMarket = overridable('agentCreateMarket');

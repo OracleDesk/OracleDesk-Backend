@@ -18,13 +18,17 @@ import { now as clockNow } from '../lib/clock';
 import { decimalToBigint } from '../lib/amounts';
 import { AppError } from '../middlewares/error.middleware';
 import { logger } from '../lib/logger';
-import { treasuryAvailableCapital, treasuryDailyUsage, treasuryRiskConfig } from './chain.service';
+import {
+  treasuryAvailableCapital,
+  treasuryDailyUsage,
+  treasuryLiquidAndQueue,
+  treasuryRiskConfig,
+} from './chain.service';
 import {
   readTreasuryAccounting,
   type AccountingFlag,
   type TreasuryAccounting,
 } from './treasury-accounting.service';
-import { logger } from '../lib/logger';
 
 const DAY_SECONDS = 86_400n;
 
@@ -48,7 +52,15 @@ export interface TreasuryBudget {
   dailyHeadroomRaw?: bigint;
   /** Known contract accounting gap flags (#299). */
   flags?: AccountingFlag[];
+  /** Which read produced the capital figures (#478). */
+  source?: 'accounting' | 'fallback';
+  /** Spendable cash, the wealth Kelly sizes against. Not reduced by the daily cap (#478). */
+  bankrollRaw?: bigint;
+  /** Why the budget is less than complete (#478). */
+  degraded?: DegradedReason[];
 }
+
+export type DegradedReason = 'ACCOUNTING_FALLBACK' | 'YIELD_READ_FAILED';
 
 /** The treasury views; injectable for tests and the backtester. */
 export interface TreasuryReader {
@@ -56,6 +68,8 @@ export interface TreasuryReader {
   getConfig(): Promise<{ max_trade: bigint; max_market: bigint; max_daily: bigint }>;
   dailyUsage(): Promise<{ amount: bigint; day_start: bigint | number }>;
   accounting?: () => Promise<TreasuryAccounting>;
+  /** Cash and queued withdrawals, read when accounting() is not available (#478). */
+  liquidAndQueue?: () => Promise<{ liquidRaw: bigint; queueReservedRaw: bigint }>;
 }
 
 export const chainTreasuryReader: TreasuryReader = {
@@ -63,6 +77,7 @@ export const chainTreasuryReader: TreasuryReader = {
   getConfig: () => treasuryRiskConfig(),
   dailyUsage: () => treasuryDailyUsage(),
   accounting: () => readTreasuryAccounting(),
+  liquidAndQueue: () => treasuryLiquidAndQueue(),
 };
 
 const maxBig = (a: bigint, b: bigint) => (a > b ? a : b);
@@ -73,7 +88,9 @@ const minBig = (a: bigint, b: bigint) => (a < b ? a : b);
  * and daily_usage in parallel (#76, #299). When `accounting()` is supported,
  * `availableRaw` is `min(spendableRaw, dailyHeadroomRaw)` — sourced from liquid
  * USDC net of withdrawal-queue reservations and never from share-denominated
- * yield. Falls back to `available_capital` when the capability is absent.
+ * yield. Without it, the budget is `liquid_capital - queue_reserved`, marked
+ * ACCOUNTING_FALLBACK. If that cannot be read either, this throws and the cycle
+ * is skipped: `available_capital` is never used for sizing (#478).
  */
 export async function readTreasuryBudget(reader: TreasuryReader = chainTreasuryReader, now: Date = clockNow()): Promise<TreasuryBudget> {
   const [acct, cfg, usage] = await Promise.all([
@@ -81,7 +98,7 @@ export async function readTreasuryBudget(reader: TreasuryReader = chainTreasuryR
       ? reader.accounting().catch((err) => {
           logger.warn(
             { err: err instanceof Error ? err.message : String(err) },
-            'treasury accounting read failed; falling back to available_capital',
+            'treasury accounting read failed; falling back to liquid_capital - queue_reserved',
           );
           return null;
         })
@@ -110,12 +127,27 @@ export async function readTreasuryBudget(reader: TreasuryReader = chainTreasuryR
       queueReservedRaw: acct.queueReservedRaw,
       dailyHeadroomRaw,
       flags: acct.flags,
+      source: 'accounting',
+      bankrollRaw: spendableRaw,
+      degraded: acct.flags.includes('YIELD_READ_FAILED') ? ['YIELD_READ_FAILED'] : [],
     };
   }
 
-  const availableRaw = await reader.availableCapital();
+  const cash = await reader.liquidAndQueue?.().catch((err) => {
+    logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'liquid capital read failed');
+    return null;
+  });
+  if (!cash) {
+    throw new AppError(503, 'TREASURY_BUDGET_DEGRADED', 'Spendable treasury cash could not be read');
+  }
+  const spendableRaw = maxBig(0n, cash.liquidRaw - cash.queueReservedRaw);
   return {
-    availableRaw: maxBig(0n, availableRaw),
+    availableRaw: spendableRaw,
+    spendableRaw,
+    bankrollRaw: spendableRaw,
+    queueReservedRaw: cash.queueReservedRaw,
+    source: 'fallback',
+    degraded: ['ACCOUNTING_FALLBACK'],
     maxTradeRaw: cfg.max_trade,
     maxMarketRaw: cfg.max_market,
     maxDailyRaw: cfg.max_daily,
@@ -144,6 +176,9 @@ export function budgetSnapshot(b: TreasuryBudget): Record<string, string | strin
     ...(b.queueReservedRaw !== undefined ? { queueReservedRaw: b.queueReservedRaw.toString() } : {}),
     ...(b.dailyHeadroomRaw !== undefined ? { dailyHeadroomRaw: b.dailyHeadroomRaw.toString() } : {}),
     ...(b.flags !== undefined ? { flags: [...b.flags] } : {}),
+    ...(b.source !== undefined ? { source: b.source } : {}),
+    ...(b.bankrollRaw !== undefined ? { bankrollRaw: b.bankrollRaw.toString() } : {}),
+    ...(b.degraded !== undefined ? { degraded: [...b.degraded] } : {}),
   };
 }
 
@@ -155,6 +190,7 @@ export function spend(b: TreasuryBudget, amountRaw: bigint): TreasuryBudget {
     dailyUsedRaw: b.dailyUsedRaw + amountRaw,
     dailyRemainingRaw: maxBig(0n, b.dailyRemainingRaw - amountRaw),
     ...(b.spendableRaw !== undefined ? { spendableRaw: maxBig(0n, b.spendableRaw - amountRaw) } : {}),
+    ...(b.bankrollRaw !== undefined ? { bankrollRaw: maxBig(0n, b.bankrollRaw - amountRaw) } : {}),
     ...(b.dailyHeadroomRaw !== undefined ? { dailyHeadroomRaw: maxBig(0n, b.dailyHeadroomRaw - amountRaw) } : {}),
   };
 }

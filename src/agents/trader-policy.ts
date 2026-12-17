@@ -361,7 +361,8 @@ export async function analyzeMarket(
       cycle.current = await env.budget();
     }
     const budget = cycle.current;
-    const bankroll = toDisplayUsdc(budget.availableRaw);
+    // Kelly sizes against spendable cash, not what is left of the daily cap (#478).
+    const bankroll = toDisplayUsdc(budget.bankrollRaw ?? budget.availableRaw);
 
     const kellyResult = calculateKellySize({
       agentProbability:  Math.max(0.01, conservativeProb),

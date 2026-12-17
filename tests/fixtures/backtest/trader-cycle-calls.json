@@ -1,13 +1,13 @@
 {
   "cycle": [
     {
-      "call": "chain.treasuryAvailableCapital"
-    },
-    {
       "call": "chain.treasuryRiskConfig"
     },
     {
       "call": "chain.treasuryDailyUsage"
+    },
+    {
+      "call": "chain.treasuryLiquidAndQueue"
     },
     {
       "call": "position.findMany",
@@ -329,7 +329,14 @@
             "dailyRemainingRaw": "1000000000000000",
             "dailyWindowStart": "<iso>",
             "dailyResetsAt": "<iso>",
-            "readAt": "<iso>"
+            "readAt": "<iso>",
+            "spendableRaw": "100000000000",
+            "queueReservedRaw": "0",
+            "source": "fallback",
+            "bankrollRaw": "100000000000",
+            "degraded": [
+              "ACCOUNTING_FALLBACK"
+            ]
           }
         },
         "correlation": {
@@ -521,13 +528,13 @@
   ],
   "paused": [
     {
-      "call": "chain.treasuryAvailableCapital"
-    },
-    {
       "call": "chain.treasuryRiskConfig"
     },
     {
       "call": "chain.treasuryDailyUsage"
+    },
+    {
+      "call": "chain.treasuryLiquidAndQueue"
     },
     {
       "call": "position.findMany",
