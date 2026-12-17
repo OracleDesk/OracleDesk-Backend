@@ -12,7 +12,8 @@
  *   3. Check for hedge opportunities on deteriorating positions
  *   4. Scan active markets for +EV opportunities
  *   5. For each mispriced market: compute Kelly size, check correlation,
- *      clamp to the treasury's headroom in base units, then trace and execute
+ *      clamp to the treasury's headroom in base units and to the portfolio
+ *      risk gate (#483), then trace and execute
  */
 import { calculateKellySize } from '../services/kelly';
 import { evaluateDailyDrawdown } from '../services/hedging.service';
@@ -24,6 +25,7 @@ import {
   type SizingBinding,
   type TreasuryBudget,
 } from '../services/treasury-budget.service';
+import { evaluateOrderRisk, type RiskGateResult, type RiskSnapshotView } from '../services/risk-gate.service';
 import { toDisplayUsdc, usdcFromNumber } from '../lib/amounts';
 import { config } from '../config';
 import { runMarketAnalyses } from './trader-scheduler';
@@ -60,6 +62,11 @@ export interface PriceAsOf {
   yesBps: string;
 }
 
+/** A RiskGateResult with its bigint written as a decimal string. */
+type RecordedRiskGate =
+  | (Omit<Extract<RiskGateResult, { ok: true }>, 'allowedRaw'> & { allowedRaw: string })
+  | Extract<RiskGateResult, { ok: false }>;
+
 /** The sizing decision recorded in the trace: every intermediate size in base units (#76). */
 export interface SizingRecord {
   kellyRaw: string;
@@ -72,6 +79,8 @@ export interface SizingRecord {
   budget: Record<string, string>;
   /** Ledger view the decision was made against (#266). */
   priceAsOf: PriceAsOf;
+  /** Portfolio risk gate (#483). Recorded when a snapshot exists, enforced only when enabled. */
+  risk?: { snapshotId: string | null; ageMs: number | null; enforced: boolean; gate: RecordedRiskGate };
 }
 
 export type ExplainStep =
@@ -87,6 +96,10 @@ export interface Explainer { step(step: ExplainStep): void }
 /** Budget state shared by the orders of one cycle. */
 interface CycleBudget {
   current: TreasuryBudget;
+  /** Loaded once per cycle; undefined until the first market needs it (#483). */
+  risk?: RiskSnapshotView | null;
+  /** Collateral of the orders already accepted this cycle (#483). */
+  riskAddedRaw?: bigint;
   /** Markets with an unresolved buy in flight (#455). */
   inflightMarkets: Set<string>;
 }
@@ -396,21 +409,54 @@ export async function analyzeMarket(
     const exposure = await env.marketExposure(market.id);
     const headroomRaw = budget.maxMarketRaw > exposure.totalRaw ? budget.maxMarketRaw - exposure.totalRaw : 0n;
     const clamped = clampSize(correlationRaw, budget, headroomRaw, params.headroomSafetyBps);
-    const binding: SizingBinding = clamped.binding === 'KELLY' && correlationRaw < kellyRaw ? 'CORRELATION' : clamped.binding;
+    let binding: SizingBinding = clamped.binding === 'KELLY' && correlationRaw < kellyRaw ? 'CORRELATION' : clamped.binding;
+    let finalRaw = clamped.sizeRaw;
+
+    // Portfolio tail risk (#483). A refused snapshot sizes the order to zero.
+    if (cycle.risk === undefined) cycle.risk = (await env.riskSnapshot?.()) ?? null;
+    const gate = evaluateOrderRisk(
+      cycle.risk,
+      cycle.riskAddedRaw ?? 0n,
+      finalRaw,
+      {
+        capitalRaw: budget.navRaw ?? budget.spendableRaw ?? budget.availableRaw,
+        worstCaseBps: config.RISK_MAX_WORST_CASE_BPS,
+        es95Bps: config.RISK_MAX_ES_BPS,
+        var99Bps: config.RISK_MAX_VAR99_BPS,
+        maxAgeMs: config.RISK_SNAPSHOT_MAX_AGE_MS,
+      },
+      env.clock.now(),
+    );
+    if (config.RISK_GATE_ENABLED) {
+      const allowedRaw = gate.ok ? gate.allowedRaw : 0n;
+      if (allowedRaw < finalRaw) {
+        finalRaw = allowedRaw;
+        binding = 'PORTFOLIO_RISK';
+      }
+    }
     const sizing: SizingRecord = {
       kellyRaw: kellyRaw.toString(),
       correlationRaw: correlationRaw.toString(),
       marketExposureRaw: exposure.totalRaw.toString(),
       marketExposureEstimated: exposure.estimated,
-      finalRaw: clamped.sizeRaw.toString(),
+      finalRaw: finalRaw.toString(),
       binding,
       safetyBps: params.headroomSafetyBps,
       budget: budgetSnapshot(budget),
       priceAsOf,
     };
+    if (cycle.risk || config.RISK_GATE_ENABLED) {
+      sizing.risk = {
+        snapshotId: cycle.risk?.id ?? null,
+        ageMs: cycle.risk ? env.clock.now().getTime() - cycle.risk.evaluatedAt.getTime() : null,
+        enforced: config.RISK_GATE_ENABLED,
+        // The sizing record is stored as JSON, which has no bigint.
+        gate: gate.ok ? { ...gate, allowedRaw: gate.allowedRaw.toString() } : gate,
+      };
+    }
     opts.explain?.step({ step: 'CAPS', sizing });
 
-    if (clamped.sizeRaw < MIN_TRADE_RAW) {
+    if (finalRaw < MIN_TRADE_RAW) {
       logger.debug({ marketId: market.id, binding, finalRaw: sizing.finalRaw }, 'Position size below minimum after caps — skipping');
       await recordDecision({
         kind: 'SKIP',
@@ -423,7 +469,7 @@ export async function analyzeMarket(
       return finish('SIZE_BELOW_MIN');
     }
 
-    const amount = toDisplayUsdc(clamped.sizeRaw);
+    const amount = toDisplayUsdc(finalRaw);
     const price  = direction === 'YES' ? marketProb : 1 - marketProb;
 
     signal?.throwIfAborted();
@@ -432,7 +478,7 @@ export async function analyzeMarket(
       marketId: market.id,
       direction,
       amount,
-      amountRaw: clamped.sizeRaw,
+      amountRaw: finalRaw,
       price,
       marketProb,
       edge,
@@ -444,7 +490,10 @@ export async function analyzeMarket(
     };
     opts.explain?.step({ step: 'ORDER', order });
     const result = await env.buy(order);
-    if (result.ok) cycle.current = spend(cycle.current, clamped.sizeRaw);
+    if (result.ok) {
+      cycle.current = spend(cycle.current, finalRaw);
+      cycle.riskAddedRaw = (cycle.riskAddedRaw ?? 0n) + finalRaw;
+    }
     await recordDecision({
       kind: result.ok ? 'BUY' : 'SKIP',
       reasonCode: result.ok ? 'BUY_ACCEPTED' : 'BUY_REJECTED',

@@ -353,6 +353,11 @@ class BacktestEnv implements TraderEnv {
     };
   }
 
+  /** No risk snapshots are replayed, so an enabled gate refuses every order (#483). */
+  async riskSnapshot(): Promise<null> {
+    return null;
+  }
+
   /** The simulated treasury's views, as production reads them from the chain (#76). */
   async budget(): Promise<TreasuryBudget> {
     this.seen('budget');

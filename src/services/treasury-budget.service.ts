@@ -252,7 +252,15 @@ export async function marketExposureRaw(marketId: string, onChainMarketId: bigin
  * What set an order's size. 'IMPACT' (#225): the FPMM sizer's interior
  * optimum, below every cap; 'KELLY': the 2.5% single-position cap.
  */
-export type SizingBinding = 'KELLY' | 'IMPACT' | 'CORRELATION' | 'MAX_TRADE' | 'MAX_MARKET' | 'DAILY' | 'AVAILABLE';
+export type SizingBinding =
+  | 'KELLY'
+  | 'IMPACT'
+  | 'CORRELATION'
+  | 'MAX_TRADE'
+  | 'MAX_MARKET'
+  | 'DAILY'
+  | 'AVAILABLE'
+  | 'PORTFOLIO_RISK';
 
 /** Smallest order worth sending: 1 USDC. */
 export const MIN_TRADE_RAW = 10_000_000n;
