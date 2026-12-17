@@ -187,7 +187,12 @@ export async function readSeedBudget(now: Date) {
 
   const [unresolved, seededInWindow] = await Promise.all([
     prisma.market.findMany({
-      where: { status: { in: ['ACTIVE', 'PENDING', 'RESOLVING'] }, seedAmountRaw: { not: null } },
+      where: {
+        status: { in: ['ACTIVE', 'PENDING', 'RESOLVING'] },
+        seedAmountRaw: { not: null },
+        // Simulated (dry-run) and released seeds never left the treasury (#452); legacy rows have a null state.
+        OR: [{ seedState: null }, { seedState: { in: ['RESERVED', 'COMMITTED'] } }],
+      },
       select: { seedAmountRaw: true },
     }),
     windowLive
@@ -322,10 +327,18 @@ export async function submitMarketCreation(
       questionHash: pinned.hash,
       metaUri: `ipfs://${pinned.cid}`,
       seedAmountRaw: seedRaw.toString(),
+      seedState: config.CHAIN_EXECUTION_MODE === 'dry-run' ? 'SIMULATED' : 'RESERVED',
     },
   });
 
   if (updated.count === 0) {
+    // A seed simulated in dry-run is a real in-flight seed once a live attempt reuses it (#452).
+    if (config.CHAIN_EXECUTION_MODE !== 'dry-run') {
+      await prisma.market.updateMany({
+        where: { id: market.id, onChainMarketId: null, seedState: 'SIMULATED' },
+        data: { seedState: 'RESERVED' },
+      });
+    }
     // Another worker persisted first: re-read the row
     const fresh = await prisma.market.findUnique({ where: { id: market.id } });
     if (!fresh) {
