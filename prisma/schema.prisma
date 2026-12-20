@@ -22,6 +22,13 @@ enum MarketStatus {
   CANCELLED
 }
 
+enum ResolutionScheme {
+  LEGACY
+  V2
+  SCALED
+  TWAP
+}
+
 enum MarketCategory {
   FED
   ECB
@@ -126,6 +133,27 @@ enum GenerationJobStatus {
   FAILED
 }
 
+enum GenerationRunState {
+  STARTED
+  SIGNALS_READY
+  PROPOSED
+  MARKET_PERSISTED
+  QUESTION_PINNED
+  CHAIN_SUBMITTED
+  CHAIN_CONFIRMED
+  TRACE_PERSISTED
+  TRACE_PINNED
+  TRACE_PUBLISHED
+  COMPLETED
+  SKIPPED
+  NEEDS_ATTENTION
+  CANCELLED
+  GATED
+  VALIDATED
+  SEED_PLANNED
+  TRACE_ENQUEUED
+}
+
 enum TraceAuditStatus {
   VERIFIED
   HASH_MISMATCH
@@ -190,6 +218,7 @@ model User {
   refunds       Refund[]
   entitlementTokens EntitlementToken[]
   x402Settlements X402Settlement[]
+  receipts       Receipt[]
 
   @@index([walletAddress])
   @@map("users")
@@ -239,6 +268,7 @@ model Market {
   /// CHECK: markets_resolution_hash_format (resolutionHash IS NULL OR 64 hex chars)
   /// sha256(XDR(ResolutionSpec)) committed on-chain at creation (ADR 0001).
   resolutionHash     String?
+  resolutionScheme   ResolutionScheme @default(LEGACY)
   /// Revealed preimage of resolutionHash, kept so it can be registered with the resolver.
   resolutionSpec     Json?
   /// Seed policy inputs, bounds, binding constraint and expected LP loss (#82).
@@ -349,6 +379,29 @@ model MarketGenerationJob {
   @@map("market_generation_jobs")
 }
 
+model MarketGenerationRun {
+  id            String            @id
+  trigger       String
+  state         GenerationRunState @default(STARTED)
+  attempts      Int               @default(0)
+  nextAttemptAt DateTime?
+  lockedBy      String?
+  lockedUntil   DateTime?
+  inputs        Json?
+  outputs       Json              @default("{}")
+  marketId      String?           @unique
+  lastError     Json?
+  fence         Int               @default(0)
+  cycleId       String?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  market Market? @relation(fields: [marketId], references: [id], onDelete: SetNull)
+
+  @@index([state, nextAttemptAt])
+  @@map("market_generation_runs")
+}
+
 /// Individual trade executed by the Trader Agent
 enum TradeOrigin {
   BACKEND
@@ -390,6 +443,17 @@ model Trade {
   status       TradeStatus    @default(PENDING)
   /// CHECK: trades_amount_nonneg (amount >= 0)
   amount       Float
+  amountRaw    Decimal?       @db.Decimal(39, 0)
+  collateralRaw Decimal?      @db.Decimal(39, 0)
+  sharesRaw    Decimal?       @db.Decimal(39, 0)
+  feeRaw       Decimal?       @db.Decimal(39, 0)
+  priceBps     Int?
+  fillPriceBps Int?
+  edgeBps      Int?
+  reserveYesRaw Decimal?      @db.Decimal(39, 0)
+  reserveNoRaw Decimal?      @db.Decimal(39, 0)
+  fillLedger   Int?
+  fillMismatch Json?
   price        Float
   edgeDetected Float
   kellyFraction Float
@@ -403,7 +467,6 @@ model Trade {
   origin       TradeOrigin    @default(BACKEND)
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
-
   market     Market          @relation(fields: [marketId], references: [id], onDelete: Cascade)
   trace      ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: SetNull)
   position   Position?
@@ -425,6 +488,7 @@ model Position {
   status       PositionStatus @default(OPEN)
   /// CHECK: positions_entry_price_range (entryPrice >= 0 AND entryPrice <= 1)
   entryPrice   Float
+  entryPriceBps Int?
   /// CHECK: positions_current_price_range (currentPrice IS NULL OR (currentPrice >= 0 AND currentPrice <= 1))
   currentPrice Float?
   size         Float
@@ -457,6 +521,7 @@ model Position {
   updatedAt    DateTime       @updatedAt
 
   market      Market          @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  predicates  PositionPredicate[]
   hedgeMarket Market?         @relation("MarketHedgePositions", fields: [hedgeMarketId], references: [id], onDelete: SetNull)
   trade       Trade           @relation(fields: [tradeId], references: [id], onDelete: Cascade)
   trace       ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: SetNull)
@@ -578,7 +643,7 @@ model AgentControl {
   scope       AgentControlScope @id
   paused      Boolean           @default(false)
   reason      String?
-  /// operator | drawdown | chain_paused | failure_breaker
+  /// operator | drawdown | chain_paused | failure_breaker | resolution_auto
   source      String?
   pausedUntil DateTime?
   /// Wallet address or 'system'.
@@ -682,6 +747,7 @@ model ReasoningTrace {
   paymentEvents PaymentEvent[]
   audits        TraceAudit[]
   publication   TracePublication?
+  traceCommit   TraceCommit?
 
   @@index([marketId])
   @@index([ipfsCid])
@@ -1020,6 +1086,7 @@ model ChainEvent {
   @@index([ledger])
   @@index([txHash])
   @@index([published, ledger])
+  /// Expression indexes for trace existence checks are created in migration 20261220110000_trace_event_lookup.
   @@map("chain_events")
 }
 
@@ -1336,6 +1403,8 @@ model TracePublication {
   /// Trace id returned by the publish_trace write, used to re-check chain state.
   submittedTraceId BigInt?
   confirmedAt      DateTime?
+  mode             String                 @default("publish")
+  decisionAbandoned Boolean                @default(false)
   createdAt        DateTime               @default(now())
   updatedAt        DateTime               @updatedAt
 
@@ -1343,6 +1412,29 @@ model TracePublication {
 
   @@index([status, nextAttemptAt])
   @@map("trace_publications")
+}
+
+/// Durable pre-trade registry commitment (#538). Salt is secret until reveal.
+model TraceCommit {
+  id             String   @id @default(uuid())
+  traceId        String?  @unique
+  commitId       BigInt?  @unique
+  traceHash      String?  @db.Char(64)
+  commitment     String   @db.Char(64)
+  salt           Bytes?
+  saltKid        String?
+  revealDeadline BigInt?
+  status         String
+  revealTraceId  BigInt?
+  missedAt       DateTime?
+  outboxId       String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  trace ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: Cascade)
+
+  @@index([status, revealDeadline])
+  @@map("trace_commits")
 }
 
 /// Idempotency-Key records for state-changing endpoints (#123). One row per
@@ -1801,10 +1893,47 @@ model DisputeReview {
   @@map("dispute_reviews")
 }
 
+/// Durable single-vote journal for automatic signer approval (#533).
+model ResolutionVote {
+  id              String   @id @default(uuid())
+  onChainMarketId BigInt
+  signer          String
+  outcome         String
+  status          String   // INTENT | SENT | CONFIRMED | FAILED
+  confidence      Float
+  evidenceHash    String
+  evidence        Json?
+  evidenceCid     String?
+  outboxId        String?
+  decidedAtLedger Int
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([onChainMarketId, signer])
+  @@map("resolution_votes")
+}
+
+model ResolutionApprovalDecision {
+  id              String   @id @default(uuid())
+  onChainMarketId BigInt
+  action          String
+  reason          String?
+  decision        Json
+  inputsHash      String
+  ledger          Int
+  createdAt       DateTime @default(now())
+
+  @@index([onChainMarketId, createdAt])
+  @@map("resolution_approval_decisions")
+}
+
 /// One alert sent (or attempted) for a subject, deduplicated by `dedupeKey`.
 model AlertDelivery {
   id        String    @id @default(uuid())
-  reviewId  String
+  reviewId  String?
+  subjectId String?
+  incidentId String?
+  kind      String    @default("open")
   /// INFO | WARN | CRITICAL
   level     String
   sink      String

@@ -12,6 +12,7 @@ import {
 } from '../src/services/price-feed-monitor.service';
 import {
   expectedOutcome,
+  scalePriceComparison,
   verifyPriceResolution,
 } from '../src/services/price-resolution-verifier.service';
 import { AlertService, type Alert, type AlertSink } from '../src/services/alerts.service';
@@ -57,6 +58,18 @@ test('expectedOutcome matches exact resolver i128 comparisons across all 4 direc
   assert.equal(expectedOutcome(100n, 100n, 'Below'), 'No');
   assert.equal(expectedOutcome(100n, 100n, 'AtOrBelow'), 'Yes');
   assert.equal(expectedOutcome(101n, 100n, 'AtOrBelow'), 'No');
+});
+
+test('scaled price comparisons normalize feed and threshold values to the higher precision', () => {
+  const feedMorePrecise = scalePriceComparison(12_345_678_900n, 8, 120_000_000n, 6);
+  assert.equal(feedMorePrecise.price, 12_345_678_900n);
+  assert.equal(feedMorePrecise.threshold, 12_000_000_000n);
+  assert.equal(feedMorePrecise.priceScale, 1n);
+
+  const thresholdMorePrecise = scalePriceComparison(123_456_789n, 6, 12_000_000_000n, 8);
+  assert.equal(thresholdMorePrecise.price, 12_345_678_900n);
+  assert.equal(thresholdMorePrecise.threshold, 12_000_000_000n);
+  assert.equal(thresholdMorePrecise.priceScale, 100n);
 });
 
 test('evaluateFeedHealth classifies OK, WARN and CRITICAL conditions accurately', () => {
