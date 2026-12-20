@@ -231,6 +231,12 @@ threshold and finalises market-core directly.
 - **Exact threshold**: `toFixedPoint(human, decimals)` uses string arithmetic
   (never `parseFloat`) and rejects excess precision rather than rounding, since
   a wrongly-scaled threshold silently flips outcomes.
+- **Scaled commitment scheme**: `PRICE_SPEC_SCHEME=scaled` (default) stores the
+  proposal's own decimal precision in `price_scaled` and commits the binding
+  encoded `ScaledPriceConfig`. The market persists `resolutionScheme`; old rows
+  default to `LEGACY` and continue using `register_price_spec`. The verifier
+  reads `PriceResolutionScaled` beside `PriceResolutionV2` when available and
+  checks the emitted scale and outcome before comparing close-time feed data.
 - **Deterministic text**: `renderPriceQuestion()` renders the question from the
   structured fields, and that rendering replaces the LLM text for price markets,
   so the human question and the committed spec cannot disagree. The pinned
@@ -370,7 +376,7 @@ Publication is durable (#131). Each trace that should be on-chain gets a `trace_
 |---|---|
 | `AWAITING_PIN` | Pin the stored payload. A missing Pinata config parks the row for an hour; other pin errors retry. |
 | `AWAITING_MARKET` | Wait for `Market.onChainMarketId` (re-checked every 5 min, not counted as an attempt). A `CANCELLED` market fails the row with `MARKET_CANCELLED`. |
-| `READY` | Never publish twice: a trace already linked by the indexer, or the same agent + `trace_hash` among the market's 10 newest registry traces (`market_trace_at`), is confirmed without a write. Otherwise `publish_trace` is called once. |
+| `READY` | Never publish twice: check prior outbox attempts, indexed `TracePublished` events by hash, then only the unindexed registry tail. Every positive is confirmed against the registry. In-flight attempts or uncertain indexer coverage park the row; `publish_trace` runs only after a confident `ABSENT`. |
 | `SUBMITTED` | Waiting for the indexer. After `TRACE_CONFIRM_TIMEOUT_MS` the submitted trace id is re-read on-chain before any retry, so a landed transaction isn't repeated. |
 | `CONFIRMED` | Set by the indexer's `TracePublished` event (matching `trace_hash`) or by the chain checks above. |
 | `FAILED` | `AgentNotRegistered` / `EmptyAction` / `EmptyCid`, a voided market, or `TRACE_PUBLISH_MAX_ATTEMPTS` reached. `lastError` says which. |
@@ -485,7 +491,7 @@ Outcomes are decided on-chain by the resolver contract. The backend only reads `
 
 Markets created with a `signers` spec commit to an m-of-n signer set. `signer-portal.service.ts` serves the people in that set; it coordinates and never holds a signer key.
 
-- **Authority is the committed spec, not the environment.** `RESOLUTION_SIGNERS` can change after a market exists, so membership is read from `Market.resolutionSpec`, and that JSON is trusted only after it re-hashes (`resolutionHash()`) to `Market.resolutionHash` and to the market's on-chain `resolution_hash`. Any mismatch is `409 SPEC_MISMATCH`.
+- **Authority is the committed spec, not the environment.** `RESOLUTION_SIGNERS` can change after a market exists, so membership is read from `Market.resolutionSpec`, and that JSON is trusted only after its persisted `resolutionScheme`-specific commitment re-hashes to `Market.resolutionHash` and to the market's on-chain `resolution_hash`. Any mismatch is `409 SPEC_MISMATCH`.
 - **Prepare** builds `resolver.attest` with a client whose `publicKey` is the signer and which has no signer callback, so the signer is the transaction source and source-account auth satisfies `signer.require_auth()`. The transaction is simulated, must need no other signers, carries time bounds, and is stored with its hash in `signer_attestations`.
 - **Submit** parses the signed envelope, requires its hash to equal the prepared hash (signatures do not change a hash, a different transaction or network does), checks expiry, verifies the wallet's signature, claims the row (`PREPARED` → `SUBMITTED`) so a double submit broadcasts once, then polls for the result.
 - **Counts are api-observed.** The resolver emits no per-attestation event and has no count view, so progress counts only attestations confirmed through this API. The proposal comes from the indexed `ResolutionProposed` event, and a proposal the observed counts cannot explain is reported as `attestationsOutsideApi`.

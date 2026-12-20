@@ -136,10 +136,11 @@ export async function evaluatePredicate(
 export async function attachTracePredicatesToPosition(
   positionId: string,
   traceId: string | null | undefined,
+  tx: Pick<Prisma.TransactionClient, 'reasoningTrace' | 'positionPredicate'> = prisma,
 ): Promise<number> {
   if (!traceId) return 0;
 
-  const trace = await prisma.reasoningTrace.findUnique({
+  const trace = await tx.reasoningTrace.findUnique({
     where: { id: traceId },
     select: { hedgePredicates: true },
   });
@@ -162,7 +163,7 @@ export async function attachTracePredicatesToPosition(
 
   if (rows.length === 0) return 0;
 
-  const result = await prisma.positionPredicate.createMany({
+  const result = await tx.positionPredicate.createMany({
     data: rows,
     skipDuplicates: true,
   });

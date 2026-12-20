@@ -21,7 +21,7 @@ import { config } from '../config';
 import { CONTRACTS } from '../config/contracts';
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
-import { resolutionHash, validateResolutionSpec, type ResolutionSpecJson } from '../lib/resolution-spec';
+import { marketCommitmentHash, validateResolutionSpec, type ResolutionSpecJson } from '../lib/resolution-spec';
 import { canonicalJson, sha256Hex } from '../utils/hash.util';
 import { AppError } from '../middlewares/error.middleware';
 import { AlertService, type DisputeAlert, type AlertLevel } from './alerts.service';
@@ -96,7 +96,7 @@ export async function ledgerTime(): Promise<LedgerTime> {
 // ─── Recording proposals (called by the indexer) ─────────────────────────
 
 /** The market's signer spec, only if it re-hashes to the hash committed in Market.resolutionHash. */
-export function verifiedSignerSpec(market: Pick<Market, 'resolutionSpec' | 'resolutionHash'> | null):
+export function verifiedSignerSpec(market: Pick<Market, 'resolutionSpec' | 'resolutionHash' | 'resolutionScheme'> | null):
   | { spec: Extract<ResolutionSpecJson, { kind: 'signers' }> }
   | { error: string } {
   if (!market) return { error: 'UNKNOWN_MARKET' };
@@ -104,7 +104,7 @@ export function verifiedSignerSpec(market: Pick<Market, 'resolutionSpec' | 'reso
   const spec = market.resolutionSpec as unknown as ResolutionSpecJson;
   try {
     validateResolutionSpec(spec);
-    if (resolutionHash(spec).toString('hex') !== market.resolutionHash.toLowerCase()) return { error: 'SPEC_HASH_MISMATCH' };
+    if (marketCommitmentHash(market).toString('hex') !== market.resolutionHash.toLowerCase()) return { error: 'SPEC_HASH_MISMATCH' };
   } catch {
     return { error: 'SPEC_HASH_MISMATCH' };
   }
