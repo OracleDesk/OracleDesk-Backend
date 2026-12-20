@@ -160,3 +160,9 @@ simulation diagnostics or local re-checks (`attributeTradeBoundFailure` in
 `src/services/stellar/failures.ts`). Request: dedicated treasury `Error`
 variants `DeadlineExpired` and `LimitPriceExceeded` for `agent_buy_v2` /
 `agent_sell_v2`.
+## Agentd trace discriminator (#536)
+
+Add `kind: "oracledesk.agentd.trace"` to new agentd v2 trace documents and
+publish that discriminator in the contracts schema. Keep it optional while
+reading old v2 documents. Point the contracts `$id` at the backend-served
+`/api/v1/schemas/agentd-trace/v2.json` URL.

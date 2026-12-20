@@ -75,7 +75,7 @@ export const DEFAULT_CLASS_POLICY: ClassPolicyMap = {
 };
 
 export type BreakerState = 'closed' | 'open' | 'half-open';
-export type CallOutcome = 'ok' | 'error' | 'quota';
+export type CallOutcome = 'ok' | 'error' | 'quota' | 'aborted';
 export type BudgetRejectReason = 'CLASS_CAP' | 'RESERVED_FOR_GUARANTEES' | 'BORROW_DENIED';
 
 export interface AcquireParams {
@@ -484,6 +484,9 @@ elseif outcome == 'quota' then
     if m > openMs then openMs = m end
   end
   open(openMs)
+elseif outcome == 'aborted' then
+  -- Parent cancellation is not a provider failure and leaves probe state alone.
+  return 1
 else
   if state == 'half-open' then
     if holder == ARGV[1] or holder2 == ARGV[1] then open(openMs) end
@@ -859,6 +862,10 @@ export class MemoryGuardStore implements LlmGuardStore {
       }
     } else if (p.outcome === 'quota') {
       open(p.openUntilMidnight ? Math.max(p.openMs, this.msToMidnight(now)) : p.openMs);
+    } else if (p.outcome === 'aborted') {
+      // Cancellation is not evidence of provider failure and does not close
+      // an existing half-open probe.
+      return;
     } else if (br.state === 'half-open') {
       if (br.probeHolder === p.leaseId || br.probeHolder2 === p.leaseId) open(p.openMs);
     } else if (br.state === 'closed') {

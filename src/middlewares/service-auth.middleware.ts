@@ -7,6 +7,7 @@ import { config } from '../config';
 import { previousSecret, secret } from '../config/secrets';
 import { logger } from '../lib/logger';
 import { sendError } from '../utils/response.util';
+import { readSessionCookie } from '../lib/session-cookie';
 
 /**
  * HMAC service authentication for backend-to-backend calls (#219), used by
@@ -76,6 +77,14 @@ export function requireServiceAuth(opts: { now?: () => number } = {}): RequestHa
 function requireServiceAuthImpl(opts: { now?: () => number } = {}): RequestHandler {
   const now = opts.now ?? Date.now;
   return (req: Request, res: Response, next: NextFunction): void => {
+    // #390: a browser could attach the ambient od_session cookie to a
+    // same-origin service call; service routes authenticate only via HMAC,
+    // so never let a cookie mix in here.
+    if (readSessionCookie(req)) {
+      logger.warn({ route: req.originalUrl.split('?')[0] }, 'Service authentication rejected: cookie present');
+      sendError(res, 401, 'SERVICE_AUTH_INVALID', 'Invalid service signature');
+      return;
+    }
     const candidates = keys();
     if (candidates.length === 0) {
       sendError(res, 503, 'SERVICE_AUTH_NOT_CONFIGURED', 'Service authentication is not configured');

@@ -99,6 +99,14 @@ export interface Usage {
   model: string;
 }
 
+/** Provider error with usage metadata captured before response parsing failed. */
+export class LlmUsageError extends Error {
+  constructor(readonly original: unknown, readonly usage: Usage) {
+    super(original instanceof Error ? original.message : String(original));
+    this.name = 'LlmUsageError';
+  }
+}
+
 export interface Lease {
   id: string;
   provider: Provider;
@@ -478,7 +486,7 @@ export async function record(
 }
 
 export interface Classified {
-  outcome: 'error' | 'quota';
+  outcome: 'error' | 'quota' | 'aborted';
   options?: RecordOptions;
 }
 
@@ -498,7 +506,9 @@ export async function withLease<T>(
   try {
     result = await fn(lease);
   } catch (err) {
-    const c = opts.classify?.(err) ?? { outcome: 'error' as const };
+    const c: Classified = opts.signal?.aborted
+      ? { outcome: 'aborted' as const }
+      : opts.classify?.(err) ?? { outcome: 'error' as const };
     await record(lease, null, c.outcome, c.options);
     throw err;
   }

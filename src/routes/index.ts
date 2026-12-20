@@ -13,6 +13,7 @@ import schemasRoutes   from './schemas.routes';
 import x402AllowanceRoutes from './x402-allowance.routes';
 import leaderboardRoutes from './leaderboard.routes';
 import { noStore } from '../middlewares/cache.middleware';
+import { csrfProtection } from '../middlewares/csrf.middleware';
 import signerRoutes from './signer.routes';
 
 const router = Router();
@@ -24,6 +25,11 @@ router.use((req, res, next) => {
   }
   next();
 });
+
+// #390: double-submit CSRF check for cookie-authenticated mutations. Runs
+// before route matching so it covers every mounted path, including the
+// /internal re-mount of this router.
+router.use(csrfProtection);
 
 router.use('/auth',      authRoutes);
 router.use('/markets',   marketRoutes);

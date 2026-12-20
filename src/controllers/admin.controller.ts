@@ -657,3 +657,57 @@ export async function setLlmModelDemotion(req: Request, res: Response): Promise<
   await syncActiveDemotions();
   sendSuccess(res, result);
 }
+
+/** Foreign publications of a known trace hash; ack is recorded in the admin audit middleware. */
+export async function listForeignTraceCopies(req: Request, res: Response): Promise<void> {
+  const { page, limit, skip } = parsePagination(req.query as any);
+  const [rows, total] = await Promise.all([
+    prisma.foreignTraceCopy.findMany({ orderBy: { createdAt: 'desc' }, skip, take: limit }),
+    prisma.foreignTraceCopy.count(),
+  ]);
+  sendSuccess(res, rows, 200, buildPaginationMeta(page, limit, total) as any);
+}
+
+export async function acknowledgeForeignTraceCopy(req: Request, res: Response): Promise<void> {
+  const id = String(req.params.id);
+  const row = await prisma.foreignTraceCopy.findUnique({ where: { id } });
+  if (!row) throw new AppError(404, 'FOREIGN_COPY_NOT_FOUND', 'Foreign trace copy alert not found');
+  const updated = row.ackAt ? row : await prisma.foreignTraceCopy.update({
+    where: { id }, data: { ackAt: new Date(), ackBy: actor(req) },
+  });
+  sendSuccess(res, updated);
+}
+
+const revokeSubscriptionSchema = z.object({
+  reason: z.string().min(1).max(500),
+});
+
+/**
+ * POST /admin/subscriptions/:id/revoke (#437). A conditional update
+ * (`where: { id, status: 'ACTIVE' }`) makes a double-click revoke once;
+ * entitlement tokens are revoked in the same flow a refund can reuse.
+ */
+export async function revokeSubscription(req: Request, res: Response): Promise<void> {
+  const parsed = revokeSubscriptionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'reason is required', parsed.error.flatten().fieldErrors as any);
+  }
+  const id = String(req.params.id);
+  const { revokeSubscriptionEntitlements } = await import('../services/entitlement/access.service');
+
+  const { count } = await prisma.subscription.updateMany({
+    where: { id, status: 'ACTIVE' },
+    data: { status: 'REVOKED' },
+  });
+  if (count === 0) {
+    const existing = await prisma.subscription.findUnique({ where: { id } });
+    if (!existing) throw new AppError(404, 'SUBSCRIPTION_NOT_FOUND', 'Subscription not found');
+    // Already revoked/expired/etc: idempotent no-op, matching the double-click case.
+    sendSuccess(res, { id, status: existing.status, revokedTokens: 0 });
+    return;
+  }
+
+  const revokedTokens = await revokeSubscriptionEntitlements(id, parsed.data.reason);
+  logger.info({ subscriptionId: id, actor: actor(req), reason: parsed.data.reason, revokedTokens }, 'Subscription revoked by admin');
+  sendSuccess(res, { id, status: 'REVOKED', revokedTokens });
+}

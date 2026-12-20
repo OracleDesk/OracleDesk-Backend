@@ -168,8 +168,8 @@ async function sweepCopyTrades(): Promise<void> {
             (((ct as any).outcome === 'YES' && outcomeTag === 'Yes') || ((ct as any).outcome === 'NO' && outcomeTag === 'No'))
           ) {
             const collateral = BigInt(params?.collateral ?? 0);
-            const done = await prisma.copyTrade.update({
-              where: { id: ct.id },
+            const { count } = await prisma.copyTrade.updateMany({
+              where: { id: ct.id, status: CopyTradeStatus.CONFIRMING, txHash: ct.txHash },
               data: {
                 status: CopyTradeStatus.EXECUTED,
                 collateralRaw: collateral.toString(),
@@ -182,7 +182,10 @@ async function sweepCopyTrades(): Promise<void> {
                 failureCode: null,
               },
             });
-            notifyCopyTradeConfirmed({ ...done, userId: done?.userId ?? ct.userId }, true);
+            if (count === 1) {
+              const done = await prisma.copyTrade.findUnique({ where: { id: ct.id } });
+              if (done) notifyCopyTradeConfirmed({ ...done, userId: done.userId ?? ct.userId }, true);
+            }
             continue;
           }
         }
@@ -198,8 +201,8 @@ async function sweepCopyTrades(): Promise<void> {
           maxCollateral,
         });
 
-        const executed = await prisma.copyTrade.update({
-          where: { id: ct.id },
+        const { count } = await prisma.copyTrade.updateMany({
+          where: { id: ct.id, status: CopyTradeStatus.CONFIRMING, txHash: ct.txHash },
           data: {
             status: CopyTradeStatus.EXECUTED,
             collateralRaw: verified.collateral.toString(),
@@ -212,16 +215,19 @@ async function sweepCopyTrades(): Promise<void> {
             failureCode: null,
           },
         });
-        notifyCopyTradeConfirmed({ ...executed, userId: executed?.userId ?? ct.userId }, true);
+        if (count === 1) {
+          const executed = await prisma.copyTrade.findUnique({ where: { id: ct.id } });
+          if (executed) notifyCopyTradeConfirmed({ ...executed, userId: executed.userId ?? ct.userId }, true);
+        }
       } catch (err: any) {
         if (err instanceof CopyTradePendingError) {
-          await prisma.copyTrade.update({
-            where: { id: ct.id },
+          await prisma.copyTrade.updateMany({
+            where: { id: ct.id, status: CopyTradeStatus.CONFIRMING, txHash: ct.txHash, verificationAttempts: ct.verificationAttempts },
             data: { verificationAttempts: { increment: 1 } },
           });
         } else if (err instanceof AppError && err.statusCode === 422) {
-          await prisma.copyTrade.update({
-            where: { id: ct.id },
+          await prisma.copyTrade.updateMany({
+            where: { id: ct.id, status: CopyTradeStatus.CONFIRMING, txHash: ct.txHash },
             data: { status: CopyTradeStatus.FAILED, failureCode: err.code },
           });
         }

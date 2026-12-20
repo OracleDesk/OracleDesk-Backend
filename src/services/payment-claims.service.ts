@@ -21,7 +21,7 @@ export type ClaimChannel =
 
 export interface ClaimableEvent {
   opIndex: number | null;
-  eventIndex?: number;
+  eventIndex: number;
   amount: bigint;
 }
 
@@ -69,12 +69,17 @@ export async function claimTransferEvents(
   params: ClaimParams,
 ): Promise<Array<{ id: string; txHash: string; opIndex: number; eventIndex: number }>> {
   const txHash = params.txHash.toLowerCase();
+  // Serialize claim creation per transaction and keep legacy claims blocking
+  // their operation until an explicit backfill resolves their old identity.
+  if (typeof (tx as any).$executeRawUnsafe === 'function') {
+    await (tx as any).$executeRawUnsafe('SELECT pg_advisory_xact_lock(hashtext($1))', `payment-claim:${txHash}`);
+  }
   const events: Array<{ opIndex: number; eventIndex: number; amount: bigint }> =
     params.transfers.length > 0
       ? [...params.transfers]
           .map((t) => ({
             opIndex: t.opIndex ?? 0,
-            eventIndex: t.eventIndex ?? 0,
+            eventIndex: t.eventIndex,
             amount: t.amount,
           }))
           .sort((a, b) => a.opIndex - b.opIndex || a.eventIndex - b.eventIndex)
@@ -83,6 +88,15 @@ export async function claimTransferEvents(
   const created: Array<{ id: string; txHash: string; opIndex: number; eventIndex: number }> = [];
   for (const ev of events) {
     try {
+      const legacy = await (tx as any).paymentClaim.findFirst?.({
+        where: { txHash, opIndex: ev.opIndex, claimVersion: 1, legacyResolved: false },
+        select: { id: true },
+      });
+      if (legacy) {
+        throw new AppError(409, 'PAYMENT_TRANSFER_ALREADY_CLAIMED',
+          'This operation has an unresolved legacy payment claim',
+          { txHash, opIndex: ev.opIndex, legacyClaimId: legacy.id, reason: 'LEGACY_CLAIM_UNRESOLVED' });
+      }
       const row = await (tx as any).paymentClaim.create({
         data: {
           txHash,
@@ -93,6 +107,8 @@ export async function claimTransferEvents(
           amountRaw: ev.amount.toString(),
           paymentEventId: params.paymentEventId ?? null,
           x402SettlementTxHash: params.x402SettlementTxHash ?? null,
+          claimVersion: 2,
+          legacyResolved: true,
         },
       });
       created.push({

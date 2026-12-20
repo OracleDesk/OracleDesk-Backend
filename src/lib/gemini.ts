@@ -13,6 +13,7 @@ import { deadline, TimeoutError } from './resilience';
 import { sleep } from './clock';
 import {
   DEFAULT_CALL_CONTEXT,
+  LlmUsageError,
   withLease,
   type CallContext,
   type Usage,
@@ -163,6 +164,8 @@ export interface GeminiResult {
   reportedUsage: { inputTokens: number; outputTokens: number } | null;
   /** HTTP attempts made, 429 retries included (#66). */
   attempts: number;
+  /** Provider-reported model version, when supplied by the SDK. */
+  modelVersion?: string;
 }
 
 async function runGemini(call: GeminiCall): Promise<GeminiResult> {
@@ -182,14 +185,21 @@ async function runGemini(call: GeminiCall): Promise<GeminiResult> {
             generationConfig: { maxOutputTokens: call.maxTokens, ...call.generationConfig } as any,
           });
           const result = await model.generateContent(call.contents, { signal: handle.signal });
-          const text: string = result.response.text();
           const usage = usageOf(result.response, modelId);
           const meta = result.response?.usageMetadata;
           const reportedUsage = meta
             ? { inputTokens: Number(meta.promptTokenCount ?? 0), outputTokens: Number(meta.candidatesTokenCount ?? 0) }
             : null;
+          const modelVersion = typeof (result.response as any)?.modelVersion === 'string'
+            ? (result.response as any).modelVersion as string : undefined;
+          let text: string;
+          try {
+            text = result.response.text();
+          } catch (err) {
+            throw new LlmUsageError(err, usage);
+          }
           // Billed even when empty: the tokens were consumed.
-          return { value: { text, usage, reportedUsage }, usage };
+          return { value: { text, usage, reportedUsage, modelVersion }, usage };
         },
         {
           signal: handle.signal,

@@ -173,6 +173,13 @@
         }
       }
     },
+    "citedSourceIds": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "string"
+      }
+    },
     "betFraction": {
       "type": [
         "number",

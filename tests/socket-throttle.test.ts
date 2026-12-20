@@ -318,3 +318,45 @@ test('slow-consumer guard degrades then disconnects sockets above thresholds', (
     }, 100);
   });
 });
+
+test('a buffered trade reports buffered, fires onPriceEmitted on flush, and priceOnly emits no trade frame (#395)', () => {
+  let currentTime = 1000;
+  const emitted: Array<{ event: string; payload: any }> = [];
+  const sink = {
+    emit(event: string, payload: unknown) {
+      emitted.push({ event, payload });
+    },
+  };
+  const throttle = new SocketThrottle(sink, {
+    priceTickMs: 1000,
+    tradeVolatile: true,
+    dropHistorical: true,
+    now: () => currentTime,
+    schedule: () => 0,
+  });
+  const marks: Array<{ marketKey: string; mark: { ledger: number; eventId: string } }> = [];
+  throttle.setPriceHooks({ onPriceEmitted: (marketKey, mark) => marks.push({ marketKey, mark }) });
+
+  const trade = { onChainMarketId: '7', priceYesBps: 6100, ledger: 200, eventId: 'ev-200' };
+  const first = throttle.handle('TRADE_EXECUTED', trade, { live: true, ledger: 200, marketKey: '7' });
+  assert.equal(first, 'buffered');
+  assert.equal(emitted.filter((e) => e.event === 'TRADE_EXECUTED').length, 1);
+
+  // A replayed trade in price-only mode re-buffers the price without a trade frame.
+  const replayed = throttle.handle('TRADE_EXECUTED', { ...trade, ledger: 201, eventId: 'ev-201' }, {
+    live: true,
+    ledger: 201,
+    marketKey: '8',
+    priceOnly: true,
+  });
+  assert.equal(replayed, 'buffered');
+  assert.equal(emitted.filter((e) => e.event === 'TRADE_EXECUTED').length, 1);
+
+  throttle.flush();
+  const prices = emitted.filter((e) => e.event === 'MARKET_PRICE');
+  assert.equal(prices.length, 2);
+  assert.deepEqual(
+    marks.map((m) => [m.marketKey, m.mark.eventId]).sort(),
+    [['7', 'ev-200'], ['8', 'ev-201']],
+  );
+});

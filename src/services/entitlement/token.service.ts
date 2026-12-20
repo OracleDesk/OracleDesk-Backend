@@ -42,6 +42,8 @@ export interface IssuedEntitlement {
   expiresAt: Date;
   kid: string;
   header: string;
+  /** The token's jti claim (#437), so callers can persist it without re-decoding. */
+  jti: string;
 }
 
 export interface EntitlementDeps {
@@ -125,6 +127,7 @@ export function issueEntitlementToken(params: {
     expiresAt: new Date(exp * 1000),
     kid: keySet.current.kid,
     header: ENTITLEMENT_HEADER,
+    jti: claims.jti,
   };
 }
 

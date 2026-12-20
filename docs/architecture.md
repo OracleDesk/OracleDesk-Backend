@@ -59,6 +59,15 @@ Backoff is jittered exponential, `min(CHAIN_RETRY_MAX_MS, CHAIN_RETRY_BASE_MS ×
 
 ### Transactional outbox (#35)
 
+When recovery resubmits a persisted `SIGNED` envelope and RPC returns `ERROR`,
+the worker decodes the transaction result and applies `decideResubmitRejection`
+before changing the row. `txInsufficientFee` requests a fee bump while ledger
+close time is before `maxTime`; `txBadSeq` fails only when RPC proves the
+sequence was consumed and the submission ledger is still retained. Other or
+inconclusive rejections remain parked with the decoded code in `error` for
+operator review. `txTooEarly` is parked and is never treated as expired.
+Recovery statistics expose `rejected`, `parked`, and `bumpRequested` counts.
+
 A live chain write is not atomic with anything the backend does around it: the process can die between signing and sending, or after the network accepted the envelope, and the caller would then record the wrong outcome (a market stuck `PENDING` after the treasury spent the seed, a `FAILED` trade whose shares the treasury holds). Every live write therefore persists a `chain_transactions` row and moves it through an explicit state machine with compare-and-set transitions:
 
 ```
@@ -372,6 +381,24 @@ A trace is canonicalised once (sorted keys, same rules as `agents/core/trace.ts`
 
 Publication is durable (#131). Each trace that should be on-chain gets a `trace_publications` row holding the exact document, worked by `src/jobs/trace-publication.worker.ts` every `TRACE_PUBLISH_CRON` (default 30 s):
 
+With `TRACE_CONFIDENTIAL=true`, private traces are sealed before pinning using
+the `oracledesk.trace.enc` v1 envelope in `docs/trace-format.md`. The registry
+hash commits to the envelope bytes; the plaintext SHA-256 and wrapped data key
+are stored separately. Public traces stay plaintext. `TRACE_KEKS` is a JSON
+object of key id to base64 encoded 32-byte KEK, and `TRACE_KEK_ACTIVE` selects
+the wrapping key. Keep old KEKs available until all trace keys are rewrapped
+with `scripts/rewrap-trace-keys.ts`. Free previews, trace lists, copy-trade
+responses, and public socket events never expose a CID or hash that could be
+used to retrieve a private payload. Clients with an active entitlement fetch
+the CID from the entitled trace response and obtain the data key from the
+authenticated key endpoint; x402 key release uses the same wrapped-key record.
+
+For identity safety, the indexer only links `TracePublished` events signed by
+the current agent addresses or `AGENT_PREVIOUS_PUBLIC_KEYS`. A foreign agent
+copying one of our hashes is recorded in `foreign_trace_copies`; it cannot
+verify or confirm our trace. Historical repair is run with
+`npm run repair:foreign-trace-links -- --dry-run` before execution.
+
 | Status | Meaning |
 |---|---|
 | `AWAITING_PIN` | Pin the stored payload. A missing Pinata config parks the row for an hour; other pin errors retry. |
@@ -380,8 +407,9 @@ Publication is durable (#131). Each trace that should be on-chain gets a `trace_
 | `SUBMITTED` | Waiting for the indexer. After `TRACE_CONFIRM_TIMEOUT_MS` the submitted trace id is re-read on-chain before any retry, so a landed transaction isn't repeated. |
 | `CONFIRMED` | Set by the indexer's `TracePublished` event (matching `trace_hash`) or by the chain checks above. |
 | `FAILED` | `AgentNotRegistered` / `EmptyAction` / `EmptyCid`, a voided market, or `TRACE_PUBLISH_MAX_ATTEMPTS` reached. `lastError` says which. |
+| `ABANDONED` | An operator explicitly closed a failed publication with a recorded reason. |
 
-Transient errors retry with backoff `min(2^attempts × 30 s, 1 h)`. Rows are claimed with `FOR UPDATE SKIP LOCKED` and leased, and chain calls run after the claim commits, so several processes can run the worker. `verified` is set only by indexer confirmation (or the duplicate checks, which read the same on-chain record) and by `POST /traces/verify`; dry-run never confirms a row or sets `verified`. The creation trace is pinned with `onChainMarketId: null` when its market is still pending and is **not** re-pinned later: that would change `trace_hash`; the `market_id` argument of `publish_trace` provides the link. Action strings live in `src/lib/trace-actions.ts`.
+Transient errors retry with backoff `min(2^attempts × 30 s, 1 h)`. Market wait polling backs off to `TRACE_MARKET_WAIT_MAX_INTERVAL_MS`; only a market classified `NEVER_SUBMITTED` can fail with `MARKET_NEVER_LANDED`, while ambiguous submitted attempts continue waiting. Operators can inspect and requeue failed publications at `/admin/trace-publications`; requeues re-enter the worker before duplicate checks, and explicit abandonment is terminal. See `docs/runbooks/trace-publication-dlq.md`. Rows are claimed with `FOR UPDATE SKIP LOCKED` and leased, and chain calls run after the claim commits, so several processes can run the worker. `verified` is set only by indexer confirmation (or the duplicate checks, which read the same on-chain record) and by `POST /traces/verify`; dry-run never confirms a row or sets `verified`. The creation trace is pinned with `onChainMarketId: null` when its market is still pending and is **not** re-pinned later: that would change `trace_hash`; the `market_id` argument of `publish_trace` provides the link. Action strings live in `src/lib/trace-actions.ts`.
 
 ### LLM provenance (#66)
 
@@ -666,6 +694,26 @@ Resolution-class findings are deferred while the indexer cursor trails the obser
 **Repairs** run only with `MONEY_AUDIT_AUTO_REPAIR=true` on a non-dry run, and only re-run the existing idempotent functions after re-reading the row outside the snapshot and confirming it is still eligible and not in flight. A repair that declines is recorded `REPORTED` with `evidence.repair = "SKIPPED"`.
 
 **Fingerprints and alerts.** `fingerprint = sha256(invariant | subjectId | evidence-core)` carries a finding across runs (`firstSeenRunId`). A finding whose fingerprint was acknowledged is recorded `ACKED` and not re-alerted. A `CRITICAL` finding is sent once per new fingerprint to the `sinksFromConfig()` alert sinks (level `CRITICAL`) and logged as a `MONEY_AUDIT_FINDING` agent log (`TRADER`, `ERROR`). Runs and findings persist in `money_audit_runs` / `money_audit_findings`; the admin endpoints are in [api.md](api.md).
+
+### Payment invariants (#435)
+
+`services/money-audit/payment-invariants.ts` adds nine invariants over `payment_events`, `subscriptions`, `payment_claims`, `receipts`, `allowance_charges`, `refunds` and `x402_settlements`, appended to `INVARIANTS` and read from the same `REPEATABLE READ` snapshot as the rest (`prismaSnapshot`'s new `confirmedPaymentEvents`/`activeSubscriptionsWithoutConfirmedEvent`/`staleReservedCharges`/`x402Settlements`/`orphanedClaims` methods — `allowance_charges` has no Prisma delegate yet (#425), so it is read with raw SQL like everything else here). Every amount comparison is `bigint` from `amountRaw` strings; the `amount` Float mirror is never read.
+
+| Invariant | Severity | Check | Repair |
+| --- | --- | --- | --- |
+| `PAYMENT_CLAIMS_SUM_MISMATCH` | HIGH | a `CONFIRMED` event's non-`REFUND` claims don't sum to `amountRaw`; a `REFUNDED` event with no `REFUND` claim or no `CONFIRMED` refund row | — |
+| `PAYMENT_EVENT_WITHOUT_CLAIM` | HIGH | `CONFIRMED` event at/after `MONEY_AUDIT_CLAIMS_SINCE_LEDGER` with no claim row at all | — |
+| `PAYMENT_EVENT_WITHOUT_SUBSCRIPTION` | CRITICAL | `CONFIRMED` `DAILY_PASS`/`PER_TRACE` event with no subscription for its `txHash` — paid, got nothing | — |
+| `SUBSCRIPTION_WITHOUT_PAYMENT` | CRITICAL | `ACTIVE` subscription with a `txHash` and no `CONFIRMED` event — access granted without payment | — |
+| `PAYMENT_WITHOUT_RECEIPT` | MEDIUM | `CONFIRMED` event at/after `MONEY_AUDIT_RECEIPTS_SINCE_LEDGER` with no `Receipt` | re-issues the receipt from stored columns, no RPC |
+| `ALLOWANCE_CHARGE_MISMATCH` | MEDIUM | `DAILY_PASS`/`PER_TRACE` event with no `COMMITTED` allowance charge for its `txHash`, or a differing amount | — |
+| `ALLOWANCE_RESERVATION_STALE` | MEDIUM | `RESERVED` charge whose `expiresAt` passed more than `MONEY_AUDIT_GRACE_MS` ago | — |
+| `X402_SETTLEMENT_UNRECORDED` | HIGH | `x402_settlements` row stuck `RECEIVED`, or `RECORDED` with no `X402_SETTLEMENT` claim | — |
+| `CLAIM_ORPHANED` | HIGH | a non-`REFUND`/`BACKFILL` claim with neither a matching event nor an x402 settlement | — |
+
+**Cut-over and scan window.** Rows before `MONEY_AUDIT_CLAIMS_SINCE_LEDGER` / `MONEY_AUDIT_RECEIPTS_SINCE_LEDGER` (or with `ledger IS NULL`) predate claims (#312) / receipts (#313) and are treated as legacy, not drift, for (b) and (e) only — the money-correctness invariants (a), (c), (d) always apply. `confirmedPaymentEvents` scans `MONEY_AUDIT_PAYMENT_LOOKBACK_DAYS` back by default; `MoneyAuditOptions.paymentFullScan` does an occasional unbounded scan.
+
+**The only repair.** `issueMissingReceipt` re-reads the event and its subscription inside a fresh transaction, rebuilds the `VerifiedTransfer` shape `issueReceiptInTx` needs from stored columns (never the RPC), and relies on the receipts table's unique `paymentEventId` to fail a concurrent repair safely. No repair here ever creates or updates a `Subscription`, `PaymentClaim` or `allowance_charges` row — repairs never grant access, only paperwork.
 
 ## Market correlations (#80)
 

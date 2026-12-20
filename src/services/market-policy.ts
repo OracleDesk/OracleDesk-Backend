@@ -55,6 +55,10 @@ export function meaningfulTokens(text: string): string[] {
     .filter(w => w.length > 2 && !STOP_WORDS.has(w));
 }
 
+export function dedupTokensOf(text: string): string[] {
+  return [...new Set(meaningfulTokens(text))].sort();
+}
+
 /**
  * How many of `tokens` occur in `other` (duplicates counted, as the lexical
  * dedup rule does). Shared by duplicate detection and the trader's

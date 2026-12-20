@@ -18,6 +18,13 @@ export const STATUS_TRANSITIONS = {
     AGREE: [], DISAGREE: [], INSUFFICIENT: [],
   },
   alertDelivery: { FAILED: ['SENT', 'FAILED'], SENT: [] },
+  copyTrade: {
+    PENDING: ['CONFIRMING', 'EXECUTED', 'CANCELLED', 'EXPIRED'],
+    CONFIRMING: ['EXECUTED', 'FAILED', 'EXPIRED', 'UNVERIFIED'],
+    EXPIRED: ['EXECUTED'], UNVERIFIED: ['EXECUTED', 'FAILED'],
+    EXECUTED: [], FAILED: [], CANCELLED: [],
+  },
+  marketReservation: { HELD: ['COMMITTED', 'RELEASED', 'EXPIRED'], COMMITTED: [], RELEASED: [], EXPIRED: [] },
 } as const;
 
 export type TransitionModel = keyof typeof STATUS_TRANSITIONS;

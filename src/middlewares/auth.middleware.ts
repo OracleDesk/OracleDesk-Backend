@@ -7,6 +7,8 @@ import { sendError } from '../utils/response.util';
 import { currentContext, promoteCallerClass } from '../lib/context';
 import { logger } from '../lib/logger';
 import { prisma } from '../lib/prisma';
+import { readSessionCookie } from '../lib/session-cookie';
+import { isSidRevoked } from '../services/session-revocation.service';
 import {
   AdminPermission,
   adminAccessFor,
@@ -52,6 +54,8 @@ declare global {
   namespace Express {
     interface Request {
       user?: JwtPayload;
+      /** Which credential authenticated this request (#390). Unset when anonymous. */
+      authTransport?: 'bearer' | 'cookie';
     }
   }
 }
@@ -59,12 +63,50 @@ declare global {
 /** Only HS256 is accepted today. EdDSA verification is added in #44. */
 const VERIFY_OPTIONS: jwt.VerifyOptions = { algorithms: ['HS256'] };
 
-export type AuthError = 'missing' | 'expired' | 'invalid';
+export type AuthError = 'missing' | 'expired' | 'invalid' | 'store_unavailable';
 
-function decode(req: Request): { user?: JwtPayload; error?: AuthError } {
+/**
+ * Decodes the request's credential. A present `Authorization` header always
+ * wins and the cookie is ignored — a malformed or expired bearer token is an
+ * error, never a silent fallback to the cookie, so a client cannot probe
+ * which credential is accepted. Only when no `Authorization` header exists is
+ * the `od_session` cookie read (#390).
+ */
+async function decode(req: Request): Promise<{ user?: JwtPayload; error?: AuthError; transport?: 'bearer' | 'cookie' }> {
   const authHeader = req.headers.authorization;
-  if (!authHeader?.startsWith('Bearer ')) return { error: 'missing' };
-  return verifyAccessToken(authHeader.slice(7));
+  if (authHeader !== undefined) {
+    if (!authHeader.startsWith('Bearer ')) return { error: 'missing' };
+    const result = verifyAccessToken(authHeader.slice(7));
+    if (result.error) return { error: result.error };
+    return { ...(await checkRevoked(result.user)), transport: 'bearer' };
+  }
+  const cookie = readSessionCookie(req);
+  if (!cookie) return { error: 'missing' };
+  const result = verifyAccessToken(cookie);
+  if (result.error) return { error: result.error };
+  const revoked = await checkRevoked(result.user, { failClosed: true });
+  return { ...revoked, transport: 'cookie' };
+}
+
+/**
+ * Checks the session (`sid`) revocation denylist. Bearer requests keep
+ * today's behaviour when the store is unavailable (log and allow); cookie
+ * requests fail closed with `store_unavailable`, since logout/upgrade is the
+ * only way to end a cookie session and a silent allow would defeat it.
+ */
+async function checkRevoked(
+  user: JwtPayload | undefined,
+  opts: { failClosed?: boolean } = {},
+): Promise<{ user?: JwtPayload; error?: AuthError }> {
+  if (!user?.sid) return { user };
+  try {
+    if (await isSidRevoked(user.sid)) return { error: 'invalid' };
+    return { user };
+  } catch (err) {
+    logger.warn({ err, sid: user.sid }, 'Session revocation lookup failed');
+    if (opts.failClosed) return { error: 'store_unavailable' };
+    return { user };
+  }
 }
 
 /**
@@ -103,26 +145,41 @@ function setContextUser(userId: string): void {
  * Require a valid JWT Bearer token. Attaches decoded payload to req.user.
  */
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const { user, error } = decode(req);
-  if (user) {
-    req.user = user;
-    setContextUser(user.userId);
-    next();
-    return;
-  }
-  if (error === 'missing') sendError(res, 401, 'UNAUTHORIZED', 'Missing or malformed Authorization header');
-  else if (error === 'expired') sendError(res, 401, 'TOKEN_EXPIRED', 'Token has expired');
-  else sendError(res, 401, 'INVALID_TOKEN', 'Token is invalid');
+  void decode(req)
+    .then(({ user, error, transport }) => {
+      if (user) {
+        req.user = user;
+        req.authTransport = transport;
+        setContextUser(user.userId);
+        next();
+        return;
+      }
+      if (error === 'missing') sendError(res, 401, 'UNAUTHORIZED', 'Missing or malformed Authorization header');
+      else if (error === 'expired') sendError(res, 401, 'TOKEN_EXPIRED', 'Token has expired');
+      else if (error === 'store_unavailable') sendError(res, 503, 'SESSION_STORE_UNAVAILABLE', 'Session store is unavailable');
+      else sendError(res, 401, 'INVALID_TOKEN', 'Token is invalid');
+    })
+    .catch((err) => {
+      logger.error({ err }, 'requireAuth failed');
+      if (!res.headersSent) sendError(res, 401, 'INVALID_TOKEN', 'Token is invalid');
+    });
 }
 
 /** Attaches req.user when a valid token is present; never rejects. */
 export function optionalAuth(req: Request, _res: Response, next: NextFunction): void {
-  const { user } = decode(req);
-  if (user) {
-    req.user = user;
-    setContextUser(user.userId);
-  }
-  next();
+  void decode(req)
+    .then(({ user, transport }) => {
+      if (user) {
+        req.user = user;
+        req.authTransport = transport;
+        setContextUser(user.userId);
+      }
+      next();
+    })
+    .catch((err) => {
+      logger.warn({ err }, 'optionalAuth failed; treating request as anonymous');
+      next();
+    });
 }
 
 /**

@@ -19,7 +19,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { Prisma } from '@prisma/client';
 import { config } from '../../config';
-import { CONTRACTS } from '../../config/contracts';
+import { CONTRACTS, PAYMENTS_RECIPIENT } from '../../config/contracts';
 import { prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { writeAgentLog } from '../../lib/agent-log';
@@ -41,15 +41,22 @@ import {
   type AuditContext,
   type AuditSnapshot,
   type Candidate,
+  type ChargeRow,
+  type ClaimRow,
   type ClosedPositionStaleMarkRow,
   type Finding,
   type FindingAction,
   type Invariant,
   type OutboxRef,
+  type PaymentEventRow,
   type PositionTradeRow,
   type RepairDeps,
+  type SubscriptionRow,
   type TradeRow,
+  type X402Row,
 } from './invariants';
+import { PAYMENT_INVARIANTS } from './payment-invariants';
+import { issueReceiptInTx } from '../receipt.service';
 
 export const MONEY_AUDIT_LOCK = 'money-audit';
 
@@ -64,6 +71,11 @@ export interface MoneyAuditOptions {
   pendingGraceMs?: number;
   autoRepair?: boolean;
   concurrency?: number;
+  /** #435: occasional full scan instead of the MONEY_AUDIT_PAYMENT_LOOKBACK_DAYS window. */
+  paymentFullScan?: boolean;
+  paymentLookbackDays?: number;
+  claimsSinceLedger?: number;
+  receiptsSinceLedger?: number;
 }
 
 export interface MoneyAuditSummary {
@@ -120,7 +132,9 @@ export async function auditMoney(opts: MoneyAuditOptions, deps: MoneyAuditDeps):
   const graceMs = opts.graceMs ?? config.MONEY_AUDIT_GRACE_MS;
   const maxRpc = opts.maxRpcCalls ?? config.MONEY_AUDIT_MAX_RPC_CALLS;
   const autoRepair = !opts.dryRun && (opts.autoRepair ?? config.MONEY_AUDIT_AUTO_REPAIR);
-  const invariants = deps.invariants ?? INVARIANTS;
+  // #435: PAYMENT_INVARIANTS is appended after the existing catalogue, so
+  // existing findings keep their ordering/fingerprints.
+  const invariants = deps.invariants ?? [...INVARIANTS, ...PAYMENT_INVARIANTS];
   const summary: MoneyAuditSummary = {
     runId, snapshotAt: opts.now, observedLedger: null, checked: 0, findings: 0, repaired: 0,
     deferred: 0, skippedInFlight: 0, rpcCalls: 0, rpcErrors: 0, budgetSkipped: 0,
@@ -153,6 +167,9 @@ export async function auditMoney(opts: MoneyAuditOptions, deps: MoneyAuditDeps):
           select: { fingerprint: true, action: true, evidence: true },
         });
       },
+      paymentLookbackDays: opts.paymentFullScan ? 36500 : opts.paymentLookbackDays ?? config.MONEY_AUDIT_PAYMENT_LOOKBACK_DAYS,
+      claimsSinceLedger: opts.claimsSinceLedger ?? config.MONEY_AUDIT_CLAIMS_SINCE_LEDGER,
+      receiptsSinceLedger: opts.receiptsSinceLedger ?? config.MONEY_AUDIT_RECEIPTS_SINCE_LEDGER,
     };
 
     // 1. Every query against the one snapshot.
@@ -495,6 +512,67 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
     async indexerCursor() {
       return (await tx.indexerCursor.findUnique({ where: { id: CURSOR_ID } }))?.lastLedger ?? null;
     },
+
+    // ── Payment invariants (#435) ──────────────────────────────────────
+    async confirmedPaymentEvents(since) {
+      // allowance_charges has no Prisma delegate on this branch (#425), so
+      // it is read with the same tx.$queryRaw everything else here uses.
+      // DECIMAL(39,0) columns are cast to ::text so bigint comparisons in
+      // the invariants never touch a Float.
+      return tx.$queryRaw<PaymentEventRow[]>`
+        SELECT
+          e.id, e."userId", e."txHash", e.type::text AS type, e.status::text AS status,
+          e."amountRaw"::text AS "amountRaw", e.ledger, e."paymentIntentId", e."createdAt", e."confirmedAt",
+          COALESCE((
+            SELECT json_agg(json_build_object('id', c.id, 'opIndex', c."opIndex", 'eventIndex', c."eventIndex", 'channel', c.channel::text, 'amountRaw', c."amountRaw"::text))
+            FROM payment_claims c WHERE c."txHash" = e."txHash"
+          ), '[]'::json) AS claims,
+          (
+            SELECT json_build_object('id', s.id, 'status', s.status::text, 'amountPaidRaw', s."amountPaidRaw"::text)
+            FROM subscriptions s WHERE s."txHash" = e."txHash" LIMIT 1
+          ) AS subscription,
+          (SELECT r.id FROM receipts r WHERE r."paymentEventId" = e.id LIMIT 1) AS "receiptId",
+          (
+            SELECT json_build_object('id', ac.id, 'status', ac.status, 'amountRaw', ac."amountRaw"::text, 'source', ac.source)
+            FROM allowance_charges ac WHERE ac."txHash" = e."txHash" LIMIT 1
+          ) AS charge,
+          (
+            SELECT json_build_object('id', rf.id, 'status', rf.status::text)
+            FROM refunds rf WHERE rf."paymentEventId" = e.id LIMIT 1
+          ) AS refund
+        FROM payment_events e
+        WHERE e."createdAt" >= ${since}
+        ORDER BY e."createdAt" ASC
+        LIMIT 5000`;
+    },
+    async activeSubscriptionsWithoutConfirmedEvent() {
+      return tx.$queryRaw<SubscriptionRow[]>`
+        SELECT s.id, s."userId", s.status::text AS status, s.type::text AS type, s."txHash", s."createdAt", s."updatedAt"
+        FROM subscriptions s
+        WHERE s.status = 'ACTIVE' AND s."txHash" IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM payment_events e WHERE e."txHash" = s."txHash" AND e.status = 'CONFIRMED')`;
+    },
+    async staleReservedCharges(expiredBefore) {
+      return tx.$queryRaw<ChargeRow[]>`
+        SELECT id, "userId", status, source, "amountRaw"::text AS "amountRaw", "txHash", "expiresAt", "updatedAt"
+        FROM allowance_charges
+        WHERE status = 'RESERVED' AND "expiresAt" IS NOT NULL AND "expiresAt" < ${expiredBefore}`;
+    },
+    async x402Settlements(updatedBefore) {
+      return tx.$queryRaw<X402Row[]>`
+        SELECT x."txHash", x."userId", x.status, x."amountRaw"::text AS "amountRaw", x."updatedAt",
+          EXISTS (SELECT 1 FROM payment_claims c WHERE c."x402SettlementTxHash" = x."txHash") AS "hasClaim"
+        FROM x402_settlements x
+        WHERE x."updatedAt" < ${updatedBefore} AND x.status IN ('RECEIVED', 'RECORDED')`;
+    },
+    async orphanedClaims() {
+      return tx.$queryRaw<ClaimRow[]>`
+        SELECT c.id, c."txHash", c.channel::text AS channel, c."userId", c."amountRaw"::text AS "amountRaw",
+          EXISTS (SELECT 1 FROM payment_events e WHERE e."txHash" = c."txHash") AS "hasEvent",
+          EXISTS (SELECT 1 FROM x402_settlements x WHERE x."txHash" = c."x402SettlementTxHash") AS "hasX402Settlement"
+        FROM payment_claims c
+        WHERE c.channel::text NOT IN ('REFUND', 'BACKFILL')`;
+    },
   };
 }
 
@@ -557,6 +635,56 @@ export function defaultRepairDeps(graceMs = config.MONEY_AUDIT_GRACE_MS): Repair
         data: mark,
       });
       return res.count === 1;
+    },
+    issueMissingReceipt: async (paymentEventId) => {
+      // #435: the only money-audit repair that writes anything. Re-reads
+      // everything fresh inside its own transaction and never calls the
+      // RPC — it reconstructs the VerifiedTransfer shape issueReceiptInTx
+      // needs from stored, already-verified columns. The receipts table's
+      // unique paymentEventId makes a concurrent repair fail safely.
+      try {
+        return await prisma.$transaction(async (tx) => {
+          const event = await tx.paymentEvent.findUnique({ where: { id: paymentEventId } });
+          if (!event || event.status !== 'CONFIRMED' || !event.amountRaw || event.ledger == null) return 'SKIPPED';
+          const existing = await tx.receipt.findUnique({ where: { paymentEventId } });
+          if (existing) return 'SKIPPED';
+          const subscription = await tx.subscription.findUnique({ where: { txHash: event.txHash } });
+          if (!subscription) return 'SKIPPED'; // never grants access; nothing to attach the receipt to
+          const transfer = {
+            txHash: event.txHash,
+            from: event.fromAddress ?? '',
+            to: PAYMENTS_RECIPIENT,
+            amount: BigInt(event.amountRaw),
+            ledger: event.ledger,
+            txSource: event.fromAddress ?? '',
+            memo: { kind: 'none' as const },
+            transfers: [{
+              contractId: '', from: event.fromAddress ?? '', to: PAYMENTS_RECIPIENT,
+              amount: BigInt(event.amountRaw), toMuxedId: null, opIndex: 0, eventIndex: 0, asset: null,
+            }],
+            toMuxedId: null,
+            createdAt: event.ledgerCloseTime ? event.ledgerCloseTime.getTime() : null,
+          } as any;
+          await issueReceiptInTx(tx, {
+            userId: event.userId,
+            subscriptionId: subscription.id,
+            paymentEventId: event.id,
+            type: event.type as 'DAILY_PASS' | 'PER_TRACE',
+            traceId: event.traceId ?? null,
+            transfer,
+            startsAt: subscription.startsAt ?? subscription.createdAt,
+            endsAt: subscription.endsAt ?? subscription.expiresAt ?? subscription.createdAt,
+            ledgerCloseAt: event.ledgerCloseTime ?? subscription.createdAt,
+          });
+          return 'REPAIRED';
+        });
+      } catch (err) {
+        // A concurrent repair hitting the unique paymentEventId constraint
+        // is the expected race; treat it (and anything else) as a skip
+        // rather than throwing out of a repair.
+        logger.warn({ err, paymentEventId }, 'Money audit: receipt repair skipped');
+        return 'SKIPPED';
+      }
     },
   };
 }

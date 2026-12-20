@@ -1,5 +1,5 @@
 import { prisma } from '../lib/prisma';
-import type { Prisma } from '@prisma/client';
+import { reviveTracePublicationsForMarket } from './market-landing.service';
 import { anchorRefs } from './pin-ledger.service';
 import { logger } from '../lib/logger';
 import { writeAgentLog } from '../lib/agent-log';
@@ -258,6 +258,7 @@ export async function linkLandedMarket(
           status: 'ACTIVE',
         },
       });
+      await reviveTracePublicationsForMarket(marketId, tx);
 
       await tx.marketCreationAttempt.upsert({
         where: { marketId },

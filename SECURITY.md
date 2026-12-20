@@ -28,6 +28,9 @@ In scope, for example:
   a network other than testnet in `live` mode.
 - A trace marked verified whose bytes don't match the on-chain hash.
 - Secrets in logs or API responses.
+- Bypassing the CSRF check on the cookie session transport (`od_session` /
+  `od_csrf`, `/auth/session`, `/auth/upgrade`), or using a cookie to
+  authenticate an HMAC-signed service route (#390).
 
 Out of scope: the contracts (report to
 [OracleDesk-SmartContract](https://github.com/OracleDesk/OracleDesk-SmartContract)),

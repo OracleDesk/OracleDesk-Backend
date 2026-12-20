@@ -159,3 +159,38 @@ reasoning trace in `ipfs_pin_refs`.
 - The GC job unpins a CID only when all of its references are `RELEASED` (or it has none and is older than the grace
   period). A pin requested again while an unpin is in flight sets `repinRequested`; the GC restores it from the content
   store after the unpin completes.
+
+## Governance verdict and the sale policy (#438)
+
+`trace_verdict` on the reasoning registry (#306) tags a published trace
+`Valid`, `HashMismatch`, `Flagged(reason)` or `AgentRevokedAfter(ledger)`. The
+backend mirrors this in `ReasoningTrace.verdict` (backend spelling:
+`VALID | HASH_MISMATCH | FLAGGED | AGENT_REVOKED_AFTER | UNKNOWN`) and refreshes
+it through `getFreshTraceVerdict`.
+
+`src/services/trace-sale-policy.ts` decides, from a verdict no older than
+`TRACE_SALE_VERDICT_MAX_AGE_SECS`, whether a trace may still be sold or served
+as premium content: `VALID` sells, `HASH_MISMATCH`/`FLAGGED`/`AGENT_REVOKED_AFTER`
+refuse by default (409/451/451), and `UNKNOWN` sells for a trace not yet
+published but refuses (503) for a published one unless `onUnavailable:
+"sell_unverified"` is configured. `TRACE_SALE_POLICY` accepts the same JSON
+shape as the x402 service's `X402_VERDICT_POLICY` (including its `Flagged`-style
+tag spellings), so one policy blob can configure both services.
+
+A refused trace's preview carries `sale: { status: "BLOCKED", reason, verdict }`
+with no per-trace price or x402 requirements; the daily pass price stays
+(`dailyPassCoversTrace: false`) because the pass is global. Existing holders
+still see the trace marked `withdrawn: true`, but `GET /traces/:id/key`
+refuses to release the data key (`451 TRACE_WITHDRAWN` for `FLAGGED`/
+`AGENT_REVOKED_AFTER`, `409 TRACE_HASH_MISMATCH` for `HASH_MISMATCH`).
+`POST /traces/:id/unlock` always records the pass payment even for a refused
+trace (the USDC transfer has already landed) but issues no entitlement token.
+
+## Trace document families
+
+Backend traces use the `oracledesk.trace` discriminator and the backend v1/v2
+schemas. agentd v2 traces use `oracledesk.agentd.trace`; older agentd v2
+documents without `kind` are recognized from the `agent`, `reasoning`, and
+`timestamp` shape. Consumers must classify by discriminator and shape because
+both families use `schemaVersion: 2`. The backend schema endpoint publishes
+both families separately.

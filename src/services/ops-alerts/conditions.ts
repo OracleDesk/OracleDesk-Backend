@@ -15,8 +15,9 @@ import { prisma } from '../../lib/prisma';
 import { socketStreamClusterStats } from '../../lib/socket-stream';
 import type { AlertLevel } from '../alerts.service';
 import { controlsOverview, type PauseSource } from '../agent-controls.service';
+import { failureClass } from '../trace-publication-dlq.service';
 
-export type SubjectType = 'agent_pause' | 'outbox_stuck' | 'outbox_unhandled' | 'cron_failing' | 'reconcile_drift' | 'socket_stream' | 'trace_reveal' | 'resolution_approval';
+export type SubjectType = 'agent_pause' | 'outbox_stuck' | 'outbox_unhandled' | 'cron_failing' | 'reconcile_drift' | 'socket_stream' | 'trace_publication_failed';
 
 export interface Observation {
   subjectKey: string;
@@ -199,41 +200,19 @@ export const socketStreamLag: Evaluator = {
   },
 };
 
-export const traceRevealDue: Evaluator = {
-  subjectType: 'trace_reveal',
-  async evaluate() {
-    const { ledgerTime } = await import('../dispute-monitor.service');
-    const now = BigInt(Math.floor((await ledgerTime()).ledgerTime.getTime() / 1000));
-    const rows = await prisma.traceCommit.findMany({
-      where: { OR: [{ status: 'MISSED' }, { status: { in: ['COMMITTED', 'REVEALING'] }, revealDeadline: { not: null } }] },
-      select: { id: true, traceId: true, commitId: true, revealDeadline: true, status: true },
-    });
-    return rows.flatMap((row) => {
-      const deadline = row.revealDeadline === null ? null : BigInt(row.revealDeadline);
-      const overdue = row.status === 'MISSED' || (deadline !== null && now > deadline);
-      const due = overdue || (deadline !== null && deadline - now <= BigInt(config.TRACE_REVEAL_ALERT_BEFORE_SECS));
-      if (!due) return [];
-      return [{ subjectKey: `trace-commit:${row.id}`, bad: true, severity: overdue ? 'CRITICAL' as const : 'WARN' as const,
-        summary: overdue ? `Trace reveal deadline missed for commit ${row.commitId ?? row.id}` : `Trace commit ${row.commitId ?? row.id} is nearing its reveal deadline`,
-        detail: { traceId: row.traceId, commitId: row.commitId?.toString() ?? null, deadline: deadline?.toString() ?? null, ledgerNow: now.toString() } }];
-    });
-  },
-};
-
-export const resolutionNeedsHuman: Evaluator = {
-  subjectType: 'resolution_approval',
+export const tracePublicationFailed: Evaluator = {
+  subjectType: 'trace_publication_failed',
   async evaluate(now) {
-    const rows = await prisma.resolutionApprovalDecision.findMany({
-      where: { action: 'ESCALATE', createdAt: { gte: new Date(now.getTime() - 10 * 60_000) } },
-      orderBy: { createdAt: 'desc' },
-      distinct: ['onChainMarketId'],
-      select: { onChainMarketId: true, reason: true, createdAt: true },
-    });
-    return rows.map((row) => {
-      const critical = row.reason === 'equivocation_risk' || row.reason === 'window_disputed' || row.reason === 'spec_unverified';
-      return { subjectKey: `resolution:${row.onChainMarketId}`, bad: true, severity: critical ? 'CRITICAL' as const : 'WARN' as const,
-        summary: `Automatic resolution approval escalated market ${row.onChainMarketId}: ${row.reason ?? 'unknown reason'}`,
-        detail: { marketId: row.onChainMarketId.toString(), reason: row.reason, decisionAt: row.createdAt.toISOString() } };
+    const rows = await prisma.tracePublication.findMany({ where: { status: 'FAILED' }, select: { id: true, lastError: true, failedAt: true } });
+    const groups = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const key = failureClass(row.lastError);
+      groups.set(key, [...(groups.get(key) ?? []), row]);
+    }
+    return (['agent', 'payload', 'market', 'unconfirmed', 'exhausted'] as const).map((key) => {
+      const group = groups.get(key) ?? [];
+      return { subjectKey: key, bad: group.length > 0, severity: key === 'agent' ? 'CRITICAL' as const : 'WARN' as const,
+        summary: `${group.length} failed trace publication(s): ${key}`, detail: { count: group.length, evaluatedAt: now.toISOString() } };
     });
   },
 };
@@ -245,6 +224,5 @@ export const DEFAULT_EVALUATORS: readonly Evaluator[] = [
   cronFailing,
   reconcileDrift,
   socketStreamLag,
-  traceRevealDue,
-  resolutionNeedsHuman,
+  tracePublicationFailed,
 ];

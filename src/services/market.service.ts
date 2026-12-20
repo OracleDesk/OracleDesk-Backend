@@ -3,6 +3,7 @@
 import { prisma } from "../lib/prisma";
 import { writeAgentLog } from "../lib/agent-log";
 import { callLLMStructured } from '../lib/llm';
+import { dedupTokensOf } from './market-policy';
 import { marketProposalV1 } from '../lib/prompts';
 import type { LlmProvenance } from '../lib/llm/provenance';
 import { LlmBudgetExceeded, type CallContext } from '../lib/llm-budget';
@@ -182,7 +183,9 @@ export interface GeneratedProposal {
 export async function generateMarketQuestion(
   signals: AggregatedSignals,
   ctx: CallContext = { purpose: 'market_generation', priority: 'cron' },
+  opts: { signal?: AbortSignal } = {},
 ): Promise<GeneratedProposal> {
+  opts.signal?.throwIfAborted();
   const existingMarkets = await prisma.market.findMany({
     where:  { status: { in: ['PENDING', 'ACTIVE'] } },
     select: { question: true, category: true },
@@ -216,6 +219,7 @@ export async function generateMarketQuestion(
         maxTokens: 4096,
         ctx,
         task: 'market_generation',
+        signal: opts.signal,
         prompt: { id: marketProposalV1.id, version: marketProposalV1.version, hash: marketProposalV1.contentHash },
       },
     );
@@ -407,6 +411,7 @@ export async function createMarketFromProposal(
   const market = await (tx ?? prisma).market.create({
     data: {
       question:           proposal.market_question,
+      dedupTokens:        dedupTokensOf(proposal.market_question),
       category:           finalCategory,
       status:             "PENDING",
       settlementCurrency: "USDC",
@@ -488,10 +493,9 @@ export async function prepareResolvableProposal(
  *     "hold…unchanged" vs "keep…unchanged" vs "remain at").
  */
 export async function isDuplicateMarket(question: string): Promise<boolean> {
-  const activeMarkets = await prisma.market.findMany({
-    where:  { status: { in: ['PENDING', 'ACTIVE'] } },
-    select: { question: true },
-  });
+  const activeMarkets = await prisma.$queryRaw<Array<{ question: string }>>`
+    SELECT question FROM markets WHERE status IN ('PENDING', 'ACTIVE')
+      AND ("dedupTokens" && ${dedupTokensOf(question)}::text[] OR "dedupTokens" = '{}')`;
   return isDuplicateOf(question, activeMarkets.map((m) => m.question));
 }
 

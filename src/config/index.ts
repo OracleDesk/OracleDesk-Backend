@@ -89,7 +89,7 @@ const reflectorFeeds = z
 
 // outbox, signers and channels are the chain-write probes (#220); they are only
 // ever critical on an instance that writes (see isChainWriter in health.service).
-export const PROBE_NAMES = ['database', 'redis', 'rpc', 'indexer', 'outbox', 'signers', 'channels'] as const;
+export const PROBE_NAMES = ['database', 'redis', 'rpc', 'indexer', 'outbox', 'signers', 'channels', 'trace_publications'] as const;
 
 const probeName = z
   .string()
@@ -235,6 +235,13 @@ export const envObjectSchema = z
     AUTH_IP_HASH_SALT: optionalString,
     // Express `trust proxy`; a comma list of hops or addresses, or "true".
     TRUST_PROXY: optionalString,
+    // ── Cookie session transport (#390) ───────────────────────────────────
+    // SESSION_COOKIE_SECURE has no schema default: loadConfig() resolves it
+    // from NODE_ENV before parsing (secure in production, permissive for
+    // local http development) unless the operator sets it explicitly.
+    SESSION_COOKIE_SECURE: z.enum(['true', 'false']).transform((v) => v === 'true'),
+    SESSION_COOKIE_SAMESITE: z.enum(['lax', 'strict', 'none']).default('lax'),
+    SESSION_COOKIE_DOMAIN: optionalString,
     // ── Premium session device cap (#288) ────────────────────────────────
     PREMIUM_MAX_DEVICES: z.string().default('2').transform(Number)
       .pipe(z.number().int().min(1).max(20)),
@@ -275,6 +282,12 @@ export const envObjectSchema = z
 
     // ── Stellar ───────────────────────────────────────────────────────────
     STELLAR_RPC_URL: z.string().url().default('https://soroban-testnet.stellar.org'),
+    PAYMENT_HISTORY_SOURCE: z.enum(['none', 'rpc-archive']).default('none'),
+    PAYMENT_HISTORY_RPC_URL: z.string().url().optional(),
+    PAYMENT_HISTORY_MAX_PER_USER_PER_HOUR: z.string().default('20').transform(Number).pipe(z.number().int().min(1)),
+    PAYMENT_HISTORY_EDGE_SECONDS: z.string().default('600').transform(Number).pipe(z.number().int().min(0)),
+    TIMEOUT_HISTORY_READ_MS: z.string().default('10000').transform(Number).pipe(z.number().int().min(100)),
+    BULKHEAD_HISTORY_READ: z.string().default('8').transform(Number).pipe(z.number().int().min(1)),
     /** HTTP transport timeout (ms) applied to every rpc.Server httpClient (#409). */
     STELLAR_RPC_TRANSPORT_TIMEOUT_MS: z.string().default('60000').transform(Number).pipe(z.number().int().min(100)),
     STELLAR_NETWORK_PASSPHRASE: z.string().default(Networks.TESTNET),
@@ -342,6 +355,7 @@ export const envObjectSchema = z
     PAYMENT_INTENT_MAX_OPEN: z.string().default('3').transform(Number)
       .pipe(z.number().int().min(1).max(100)),
     PAYMENT_INTENT_CONFIRM_ENABLED: boolDefault('true'),
+    PAYMENT_INTENT_MUXED_ENABLED: boolDefault('false'),
     // Six-field cron (seconds field). Each tick is bounded by the batch size.
     PAYMENT_INTENT_CONFIRM_CRON: z.string().default('*/20 * * * * *'),
     PAYMENT_INTENT_CONFIRM_BATCH: z.string().default('20').transform(Number)
@@ -371,6 +385,15 @@ export const envObjectSchema = z
     // safe backwards-compatible fallback.
     AGENT_MAKER_SECRET_KEY: optionalString,
     AGENT_TRADER_SECRET_KEY: optionalString,
+    /** Comma-separated retired G... agent public keys still accepted as ours for historical indexing. */
+    AGENT_PREVIOUS_PUBLIC_KEYS: z.string().default('').transform((v, ctx) => {
+      const keys = v.split(',').map((key) => key.trim()).filter(Boolean);
+      if (keys.some((key) => !StrKey.isValidEd25519PublicKey(key))) {
+        ctx.addIssue({ code: 'custom', message: 'must be a comma-separated list of valid Stellar G... public keys' });
+        return z.NEVER;
+      }
+      return keys;
+    }),
 
     // ── Source-account sequencing (#36) ───────────────────────────────────
     // Live writes take a fenced per-account lock in Redis before allocating a
@@ -406,6 +429,9 @@ export const envObjectSchema = z
     // means the agent account is the only signer.
     RESOLUTION_SIGNERS: commaList(stellarAccount),
     RESOLUTION_THRESHOLD: z.string().default('1').transform(Number),
+    RESOLUTION_CONTROLLED_KEYS: commaList(stellarAccount).default([]),
+    RESOLUTION_MIN_INDEPENDENT_SIGNERS: z.string().default('2').transform(Number).pipe(z.number().int().min(0)),
+    RESOLUTION_ALLOW_AGENT_RESOLVER: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
     RESOLUTION_DISPUTE_WINDOW_SECS: z.string().default('86400').transform(Number),
     PRICE_SPEC_SCHEME: z.enum(['legacy', 'scaled']).default('scaled'),
     TRACE_DUP_SCAN_MAX: z.string().default('50').transform(Number).pipe(z.number().int().min(1).max(500)),
@@ -605,6 +631,10 @@ export const envObjectSchema = z
     HEALTH_CACHE_TTL_MS: z.string().default('2000').transform(Number),
     INDEXER_MAX_LAG_LEDGERS: z.string().default('120').transform(Number),
     INDEXER_MAX_STALENESS_MS: z.string().default('60000').transform(Number),
+    TRACE_MARKET_WAIT_MAX_MS: z.string().default('259200000').transform(Number).pipe(z.number().int().min(3600000)),
+    TRACE_MARKET_WAIT_MAX_INTERVAL_MS: z.string().default('3600000').transform(Number).pipe(z.number().int().min(300000)),
+    TRACE_PUBLISH_FAILED_WARN: z.string().default('10').transform(Number).pipe(z.number().int().min(1)),
+    TRACE_PUBLISH_MAX_REQUEUES: z.string().default('3').transform(Number).pipe(z.number().int().min(1)),
     LIVENESS_MAX_LOOP_DELAY_MS: z.string().default('2000').transform(Number),
     // Chain-write readiness (#220). auto = live mode && this process runs the
     // outbox worker (PROCESS_ROLE all|worker); true/false force it. On a
@@ -892,6 +922,11 @@ export const envObjectSchema = z
     TRACE_AUDIT_VERDICT_RPC_SHARE: z.string().default('0.3').transform(Number).pipe(z.number().gt(0).lte(1)),
     TRACE_VERDICT_CRON: z.string().default('*/10 * * * *'),
     TRACE_VERDICT_MAX_RPC: z.string().default('100').transform(Number).pipe(z.number().int().min(1)),
+    // ── Trace sale policy (#438) ──────────────────────────────────────────
+    // JSON string matching the x402 VerdictPolicy format; validated below.
+    TRACE_SALE_POLICY: optionalString,
+    TRACE_SALE_VERDICT_MAX_AGE_SECS: z.string().default('300').transform(Number)
+      .pipe(z.number().int().min(0)),
 
     // ── Trace publication queue (Issue #131) ──────────────────────────────
     TRACE_PUBLISH_ENABLED: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
@@ -970,6 +1005,15 @@ export const envObjectSchema = z
       .pipe(z.number().int().min(0)),
     MONEY_AUDIT_MAX_RPC_CALLS: z.string().default('200').transform(Number)
       .pipe(z.number().int().min(0)),
+    // #435: payment rows before these ledgers have no claims/receipts at
+    // all; without the cut-over, the first run would bury real findings
+    // under thousands of legacy ones.
+    MONEY_AUDIT_CLAIMS_SINCE_LEDGER: z.string().default('0').transform(Number)
+      .pipe(z.number().int().nonnegative()),
+    MONEY_AUDIT_RECEIPTS_SINCE_LEDGER: z.string().default('0').transform(Number)
+      .pipe(z.number().int().nonnegative()),
+    MONEY_AUDIT_PAYMENT_LOOKBACK_DAYS: z.string().default('30').transform(Number)
+      .pipe(z.number().int().positive()),
 
     // ── Copy Trading (Issue #151, #294) ───────────────────────────────────
     COPY_TRADE_TTL_MINUTES: z.string().default('30').transform(Number),
@@ -1036,6 +1080,34 @@ export const envObjectSchema = z
 
 export const envSchema = envObjectSchema
   .superRefine((env, ctx) => {
+    if (env.PAYMENT_HISTORY_SOURCE === 'rpc-archive' && !env.PAYMENT_HISTORY_RPC_URL) {
+      ctx.addIssue({ code: 'custom', path: ['PAYMENT_HISTORY_RPC_URL'], message: 'required when PAYMENT_HISTORY_SOURCE=rpc-archive' });
+    }
+    // #390: SameSite=None cookies are dropped by browsers unless Secure is
+    // also set, so reject the combination at boot rather than shipping dead cookies.
+    if (env.SESSION_COOKIE_SAMESITE === 'none' && !env.SESSION_COOKIE_SECURE) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SESSION_COOKIE_SAMESITE'],
+        message: 'SESSION_COOKIE_SAMESITE=none requires SESSION_COOKIE_SECURE=true',
+      });
+    }
+    // #438: fail boot loudly on a malformed/invalid TRACE_SALE_POLICY rather
+    // than silently falling back to the default and selling what it meant to refuse.
+    if (env.TRACE_SALE_POLICY) {
+      try {
+        // Imported lazily to avoid a require cycle with trace-audit.service.
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { loadTraceSalePolicy } = require('../services/trace-sale-policy') as typeof import('../services/trace-sale-policy');
+        loadTraceSalePolicy(env.TRACE_SALE_POLICY);
+      } catch (err) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['TRACE_SALE_POLICY'],
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     // ── Login signing-key rotation (#48) ──
     const currentPublic =
       env.AUTH_SIGNING_SECRET && StrKey.isValidEd25519SecretSeed(env.AUTH_SIGNING_SECRET)
@@ -1132,6 +1204,12 @@ export const envSchema = envObjectSchema
       }
     }
     if (env.CHAIN_EXECUTION_MODE === 'live') {
+      if (env.RESOLUTION_SIGNERS.length > 0 && (env.RESOLUTION_THRESHOLD < 1 || env.RESOLUTION_THRESHOLD > env.RESOLUTION_SIGNERS.length)) {
+        ctx.addIssue({ code: 'custom', path: ['RESOLUTION_THRESHOLD'], message: 'must be between 1 and the configured signer count' });
+      }
+      if (env.RESOLUTION_ALLOW_AGENT_RESOLVER && env.NODE_ENV === 'production') {
+        ctx.addIssue({ code: 'custom', path: ['RESOLUTION_ALLOW_AGENT_RESOLVER'], message: 'is not allowed in production' });
+      }
       if (env.CORROBORATION_MODE !== 'enforce' && !env.CORROBORATION_ALLOW_OBSERVE_LIVE) {
         ctx.addIssue({
           code: 'custom',
@@ -1460,6 +1538,12 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
 
   if (resolvedEnv.CHAIN_CACHE_ENABLED === undefined) {
     resolvedEnv.CHAIN_CACHE_ENABLED = (resolvedEnv.NODE_ENV || env.NODE_ENV) === 'test' ? 'false' : 'true';
+  }
+
+  // #390: cookies are Secure by default in production, permissive otherwise
+  // so local http development keeps working. An explicit value always wins.
+  if (resolvedEnv.SESSION_COOKIE_SECURE === undefined) {
+    resolvedEnv.SESSION_COOKIE_SECURE = (resolvedEnv.NODE_ENV || env.NODE_ENV) === 'production' ? 'true' : 'false';
   }
 
   const parsed = envSchema.safeParse(resolvedEnv);

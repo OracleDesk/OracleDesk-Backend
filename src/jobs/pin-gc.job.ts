@@ -19,6 +19,7 @@ import { sha256Hex } from '../utils/hash.util';
 import { getContentStore } from '../services/content-store.service';
 import { getIpfsTransport, providerStatus, type IpfsTransport } from '../services/ipfs.service';
 import { getPinLedger, type PinLedger, type PinRef } from '../services/pin-ledger.service';
+import { classifyMarketLanding } from '../services/market-landing.service';
 
 export type OwnerVerdict =
   | { verdict: 'ANCHORED'; anchor: string }
@@ -28,43 +29,33 @@ export type OwnerVerdict =
 /** Decides what a CANDIDATE reference's owner currently allows. */
 export type OwnerResolver = (ref: PinRef, now: Date, graceMs: number) => Promise<OwnerVerdict>;
 
-const IN_FLIGHT_OUTBOX = ['BUILT', 'SIGNED', 'SUBMITTED', 'PENDING'] as const;
-
 /** Production resolver: reads the owner rows. Anything ambiguous is KEEP. */
 export const prismaOwnerResolver: OwnerResolver = async (ref, now, graceMs) => {
   const old = (d: Date) => now.getTime() - d.getTime() >= graceMs;
 
   if (ref.ownerKind === 'MARKET_QUESTION') {
-    const market = await prisma.market.findUnique({
-      where: { id: ref.ownerId },
-      select: { onChainMarketId: true, status: true, createdAt: true, creationAttempt: { select: { status: true } } },
-    });
-    if (!market) return { verdict: 'RELEASE' };
-    if (market.onChainMarketId != null) return { verdict: 'ANCHORED', anchor: `market:${market.onChainMarketId.toString()}` };
-
-    const attempt = market.creationAttempt?.status;
-    if (attempt === 'CLAIMED' || attempt === 'SUBMITTED' || attempt === 'LANDED' || attempt === 'UNKNOWN') {
-      return { verdict: 'KEEP' };
+    const landing = await classifyMarketLanding(ref.ownerId, now, prisma as any);
+    if (landing.state === 'LANDED') {
+      const market = await prisma.market.findUnique({ where: { id: ref.ownerId }, select: { onChainMarketId: true } });
+      return { verdict: 'ANCHORED', anchor: `market:${market!.onChainMarketId!.toString()}` };
     }
-    const inFlight = await prisma.chainTransaction.count({
-      where: { kind: 'market.create', refId: ref.ownerId, status: { in: [...IN_FLIGHT_OUTBOX] as never[] } },
-    });
-    if (inFlight > 0) return { verdict: 'KEEP' };
-
-    if (market.status === 'CANCELLED') return { verdict: 'RELEASE' };
-    // Dry-run markets stay PENDING forever; their document never reaches the chain.
-    if (market.status === 'PENDING' && old(market.createdAt)) return { verdict: 'RELEASE' };
+    if (landing.state === 'CANCELLED') return { verdict: 'RELEASE' };
+    if (landing.state === 'NEVER_SUBMITTED' && old(landing.since)) return { verdict: 'RELEASE' };
     return { verdict: 'KEEP' };
   }
 
   if (ref.ownerKind === 'TRACE') {
     const trace = await prisma.reasoningTrace.findUnique({
       where: { id: ref.ownerId },
-      select: { onChainTraceId: true, publication: { select: { status: true, updatedAt: true } } },
+      select: { onChainTraceId: true, marketId: true, publication: { select: { status: true, updatedAt: true, marketWaitSince: true } } },
     });
     if (!trace) return { verdict: 'RELEASE' };
     if (trace.onChainTraceId != null) return { verdict: 'ANCHORED', anchor: `trace:${trace.onChainTraceId.toString()}` };
     if (trace.publication?.status === 'FAILED' && old(trace.publication.updatedAt)) return { verdict: 'RELEASE' };
+    if (trace.publication?.status === 'AWAITING_MARKET') {
+      const landing = await classifyMarketLanding(trace.marketId, now, prisma as any);
+      if (landing.state === 'NEVER_SUBMITTED' && old(trace.publication.marketWaitSince ?? landing.since)) return { verdict: 'RELEASE' };
+    }
     return { verdict: 'KEEP' };
   }
 

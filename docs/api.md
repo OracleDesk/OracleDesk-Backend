@@ -128,6 +128,35 @@ useMutation({
 });
 ```
 
+## Session transports (#390)
+
+Two credential transports are accepted: a bearer `Authorization: Bearer <jwt>`
+header (unchanged), and an httpOnly cookie, `od_session`, set by `/auth/verify`
+or `/auth/contract/verify` when the request carries `X-Session-Mode: cookie`.
+A present `Authorization` header always wins; the cookie is read only when it
+is absent — a malformed or expired bearer token is an error, never a silent
+fallback to the cookie.
+
+Cookie-authenticated, non-safe (`POST`/`PUT`/`PATCH`/`DELETE`) requests must
+carry `X-CSRF-Token` equal to the readable `od_csrf` cookie, which is an
+HMAC bound to the session's `sid`; otherwise the request is rejected with
+`403 CSRF_INVALID`. Bearer-authenticated requests are exempt — the token is
+never sent ambiently by the browser, so there is nothing for a cross-site page
+to ride.
+
+- `GET /auth/session` → `{ userId, walletAddress, expiresAt }` from either
+  transport. `401 UNAUTHORIZED` when neither is present.
+- `POST /auth/upgrade` (bearer only) → migrates a bearer session to cookies,
+  sets `od_session`/`od_csrf`, and revokes the old session id. Returns
+  `400 UPGRADE_REQUIRES_BEARER` if called with a cookie, `401 UNAUTHORIZED`
+  (never 404) for an invalid/expired bearer token.
+- `POST /auth/logout` → revokes the current session id (if any) and clears
+  both cookies. Always `204`, even for an already-expired token.
+
+SEP-7 wallet callbacks (`/sep7/*`) and the HMAC-signed `/api/v1/x402/allowance/*`
+service routes never accept the cookie; a request to those routes that carries
+`od_session` is rejected.
+
 ## Endpoints
 
 ### Health
@@ -2186,6 +2215,35 @@ Public, immutable JSON Schema 2020-12 documents defining verifiable artefacts:
 Served with `Content-Type: application/schema+json` and `Cache-Control: public, max-age=31536000, immutable`.
 
 ---
+
+## Entitlement tokens (#437)
+
+`X-OracleDesk-Entitlement: <jws>` on `GET /traces/:id` presents a short-lived
+token minted by `POST /traces/:id/unlock`. Every issued token is persisted
+against its subscription; `GET /traces/:id` grants entitlement access only
+through `verifyTraceEntitlement`, which:
+
+- rejects a revoked token (`REVOKED`), an unpersisted one (`UNKNOWN_TOKEN`,
+  which also covers tokens issued before this change), or one whose backing
+  subscription is no longer `ACTIVE` and in window (`SUBSCRIPTION_INACTIVE`);
+- rejects a token whose `sub` claim does not match the logged-in caller
+  (`SUBJECT_MISMATCH`) — a token pasted into a script or shared with another
+  logged-in user never grants that user access;
+- for bearer-only use (no logged-in caller), accepts the token only while
+  its subscription is still active.
+
+A denial sets `X-OracleDesk-Entitlement-Status: <reason>` on the response so
+clients can drop dead tokens; it never appears in the body, and a presented
+but invalid token never upgrades access above what the caller's own session
+already has. A bearer-only entitled read is never shared-cacheable.
+
+Revocation: `revokeSubscriptionEntitlements()` sets `revokedAt` on every live
+token row for a subscription (the durable control) and best-effort mirrors
+it into a Redis fast-path store with a TTL from the token's own expiry — a
+Redis outage still denies access through the row check. It runs whenever a
+subscription leaves `ACTIVE` via `expireStaleSubscriptions`, and from
+`POST /admin/subscriptions/:id/revoke` (`refund.approve` + step-up),
+which also flips the subscription to `REVOKED`.
 
 ## Confidential Trace Key Release
 

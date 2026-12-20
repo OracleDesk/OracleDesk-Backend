@@ -9,6 +9,7 @@
 import { now as clockNow } from '../lib/clock';
 import type { Market } from '@prisma/client';
 import { config } from '../config';
+import { assertResolverPolicy } from './resolver-policy.service';
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { toContractCategory, toContractCategoryValue } from '../lib/categories';
@@ -574,6 +575,8 @@ export async function createMarketOnChain(
   spec: ResolutionSpecJson = defaultResolutionSpec(),
   plan?: SeedPlan,
 ): Promise<WriteResult<bigint>> {
-  const prep = await prepareMarketCommitment(market, spec, plan);
-  return submitMarketCreation(market, prep);
+  const assessment = assertResolverPolicy(spec);
+  await prisma.market.update({ where: { id: market.id }, data: { resolverPolicy: { ...assessment, override: config.RESOLUTION_ALLOW_AGENT_RESOLVER && assessment.verdict !== 'independent', checkedAt: new Date().toISOString() } as any } });
+  const prep = await prepareMarketCommitment(market, spec);
+  return submitMarketCreation(market, prep, plan);
 }

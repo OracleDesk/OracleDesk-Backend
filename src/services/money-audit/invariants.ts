@@ -18,7 +18,17 @@ import { TRACE_ACTIONS } from '../../lib/trace-actions';
 import { MAX_CONSECUTIVE_DEFERRALS } from '../market-reconciler.service';
 
 export type Severity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'INFO';
-export type SubjectType = 'trade' | 'position' | 'exit' | 'outbox' | 'market_side' | 'trace';
+export type SubjectType =
+  | 'trade'
+  | 'position'
+  | 'exit'
+  | 'outbox'
+  | 'market_side'
+  | 'trace'
+  | 'payment_event'
+  | 'subscription'
+  | 'allowance_charge'
+  | 'x402_settlement';
 export type FindingAction = 'REPORTED' | 'REPAIRED' | 'SKIPPED_IN_FLIGHT' | 'DEFERRED' | 'ACKED';
 
 export const IN_FLIGHT_STATUSES = ['BUILT', 'SIGNED', 'SUBMITTED', 'PENDING'] as const;
@@ -123,6 +133,66 @@ export interface ClosedPositionStaleMarkRow {
   updatedAt: Date;
 }
 
+// ─── Payment snapshot rows (#435) ────────────────────────────────────────────
+
+export interface PaymentEventRow {
+  id: string;
+  userId: string;
+  txHash: string;
+  type: 'DAILY_PASS' | 'PER_TRACE' | 'REFUND';
+  status: 'PENDING' | 'CONFIRMED' | 'FAILED' | 'REFUNDED';
+  amountRaw: string | null;
+  ledger: number | null;
+  paymentIntentId: string | null;
+  createdAt: Date;
+  confirmedAt: Date | null;
+  claims: Array<{ id: string; opIndex: number; eventIndex: number; channel: string; amountRaw: string }>;
+  subscription: { id: string; status: string; amountPaidRaw: string | null } | null;
+  receiptId: string | null;
+  charge: { id: string; status: string; amountRaw: string; source: string } | null;
+  refund: { id: string; status: string } | null;
+}
+
+export interface SubscriptionRow {
+  id: string;
+  userId: string;
+  status: string;
+  type: 'DAILY_PASS' | 'PER_TRACE';
+  txHash: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ChargeRow {
+  id: string;
+  userId: string;
+  status: string;
+  source: string;
+  amountRaw: string;
+  txHash: string | null;
+  expiresAt: Date | null;
+  updatedAt: Date;
+}
+
+export interface X402Row {
+  txHash: string;
+  userId: string;
+  status: string;
+  amountRaw: string;
+  updatedAt: Date;
+  hasClaim: boolean;
+}
+
+export interface ClaimRow {
+  id: string;
+  txHash: string;
+  channel: string;
+  userId: string | null;
+  amountRaw: string;
+  hasEvent: boolean;
+  hasX402Settlement: boolean;
+}
+
 export interface AuditSnapshot {
   executedTradesWithoutBuySuccess(): Promise<TradeRow[]>;
   positionsWithNonExecutedTrade(): Promise<PositionTradeRow[]>;
@@ -139,6 +209,13 @@ export interface AuditSnapshot {
   inFlightRefIds(refIds: string[]): Promise<Set<string>>;
   /** Indexer cursor (last fully indexed ledger) as of the snapshot. */
   indexerCursor(): Promise<number | null>;
+
+  // ── Payment invariants (#435) ──────────────────────────────────────────
+  confirmedPaymentEvents(since: Date): Promise<PaymentEventRow[]>;
+  activeSubscriptionsWithoutConfirmedEvent(): Promise<SubscriptionRow[]>;
+  staleReservedCharges(expiredBefore: Date): Promise<ChargeRow[]>;
+  x402Settlements(updatedBefore: Date): Promise<X402Row[]>;
+  orphanedClaims(): Promise<ClaimRow[]>;
 }
 
 /** Chain reads; every call counts against MONEY_AUDIT_MAX_RPC_CALLS. */
@@ -169,6 +246,14 @@ export interface AuditContext {
   treasuryTradeEvents(onChainMarketId: bigint, afterLedger: number, upToLedger: number): Promise<number>;
   /** The same subject's finding in the previous completed run, if any. */
   previousFinding(invariant: string, subjectId: string): Promise<PriorFinding | null>;
+
+  // ── Payment invariants (#435) ──────────────────────────────────────────
+  /** How far back confirmedPaymentEvents() scans by default. */
+  paymentLookbackDays: number;
+  /** Rows with ledger IS NULL or < this are legacy: skipped for (b). */
+  claimsSinceLedger: number;
+  /** Rows with ledger IS NULL or < this are legacy: skipped for (e). */
+  receiptsSinceLedger: number;
 }
 
 /** Fresh reads and the idempotent functions a repair may re-run. */
@@ -185,6 +270,8 @@ export interface RepairDeps {
   loadOutboxRow(id: string): Promise<ChainTransactionRow | null>;
   inFlightRefIds(refIds: string[]): Promise<Set<string>>;
   repairClosedPositionMark(id: string): Promise<boolean>;
+  /** #435: re-issues a receipt from stored, already-verified data. Never calls the RPC. */
+  issueMissingReceipt(paymentEventId: string): Promise<'REPAIRED' | 'SKIPPED'>;
 }
 
 export interface InFlightHints {
@@ -243,7 +330,7 @@ export function fingerprintOf(c: Pick<Candidate, 'invariant' | 'subjectId' | 'co
   return crypto.createHash('sha256').update(`${c.invariant}|${c.subjectId}|${stable(c.core)}`).digest('hex');
 }
 
-const toBig = (v: string | null | undefined): bigint => (v == null || v === '' ? 0n : BigInt(v.split('.')[0]));
+export const toBig = (v: string | null | undefined): bigint => (v == null || v === '' ? 0n : BigInt(v.split('.')[0]));
 
 /** Whether an outbox row belongs to a domain row: by refId, or by any of its hashes (fee bumps, #38). */
 export function outboxMatches(row: OutboxRef, refId: string, hashes: Array<string | null | undefined>): boolean {

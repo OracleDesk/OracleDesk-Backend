@@ -288,6 +288,20 @@ export const TRACE_V2_SCHEMA = {
   },
 };
 
+export const AGENTD_TRACE_V2_SCHEMA = {
+  $schema: 'https://json-schema.org/draft/2020-12/schema',
+  $id: 'https://oracledesk.dev/schemas/trace/v2.json',
+  'x-origin-id': 'https://oracledesk.dev/schemas/trace/v2.json',
+  title: 'OracleDesk agentd Trace v2', type: 'object', additionalProperties: false,
+  required: ['schemaVersion', 'agent', 'marketId', 'action', 'reasoning', 'inputs', 'timestamp'],
+  properties: {
+    schemaVersion: { const: 2 }, kind: { const: 'oracledesk.agentd.trace' },
+    agent: { enum: ['market-maker', 'trader'] }, marketId: { type: ['string', 'null'], pattern: '^[0-9]+$' },
+    action: { enum: ['buy', 'sell', 'create_market', 'inventory_rebalance', 'risk_reject', 'skip', 'redeem', 'claim_remainder', 'resolve'] },
+    reasoning: { type: 'string' }, inputs: { type: 'object' }, timestamp: { type: 'integer', minimum: 0 },
+  },
+};
+
 /**
  * Shared question-document properties. Both v1 and v2 pin the same core
  * shape; v2 additionally carries a `resolution` block (#74), and either
@@ -571,6 +585,7 @@ export interface SchemaTarget {
 }
 
 export const SCHEMA_TARGETS: SchemaTarget[] = [
+  { file: 'agentd-trace-v2.schema.json', path: 'agentd-trace/v2.json', schema: AGENTD_TRACE_V2_SCHEMA, title: 'Agentd Trace v2' },
   { file: 'trace.schema.json', path: 'trace/v1.json', schema: TRACE_V1_SCHEMA, title: 'Reasoning Trace v1' },
   { file: 'trace-v2.schema.json', path: 'trace/v2.json', schema: TRACE_V2_SCHEMA, title: 'Reasoning Trace v2' },
   { file: 'question.schema.json', path: 'question/v2.json', schema: QUESTION_V2_SCHEMA, title: 'Question v2' },

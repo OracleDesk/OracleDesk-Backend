@@ -582,7 +582,7 @@ export async function recoverNow(id: string, actor: string, reason: string | nul
   const store = deps.store ?? prismaOutboxStore();
   return leased(id, deps, async () => {
     const row = await loadRow(store, id);
-    const stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0 };
+    const stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0, rejected: 0, parked: 0, bumpRequested: 0 };
     const nowMs = deps.now ? deps.now() * 1000 : Date.now();
 
     if (isTerminal(row.status)) {
@@ -678,7 +678,7 @@ export async function abandon(id: string, actor: string, reason: string, deps: O
     }
     const landed = statuses.find((s) => s.status === 'SUCCESS' || s.status === 'FAILED');
     if (landed) {
-      const stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0 };
+      const stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0, rejected: 0, parked: 0, bumpRequested: 0 };
       await recoverRow(row, { server, store, now: deps.now }, stats);
       const after = await loadRow(store, id);
       await writeAudit(deps, {

@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { getTracePublication, listFailedTracePublications, postAbandonTracePublication, postBulkRequeueTracePublications, postRequeueTracePublication } from '../controllers/trace-publication-admin.controller';
 import { requireAuth, requirePermission, requireStepUp } from '../middlewares/auth.middleware';
 import { cachePolicy } from '../middlewares/cache.middleware';
 import { getPortfolio, getPositions } from '../controllers/portfolio.controller';
@@ -47,11 +48,20 @@ import {
   voidDisputeTx,
   getLlmCanary,
   setLlmModelDemotion,
+  listForeignTraceCopies,
+  acknowledgeForeignTraceCopy,
+  revokeSubscription,
 } from '../controllers/admin.controller';
 
 const router = Router();
 
 router.use(requireAuth);
+
+router.get('/trace-publications', requirePermission('admin.read'), listFailedTracePublications);
+router.get('/trace-publications/:id', requirePermission('admin.read'), getTracePublication);
+router.post('/trace-publications/requeue', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postBulkRequeueTracePublications);
+router.post('/trace-publications/:id/requeue', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postRequeueTracePublication);
+router.post('/trace-publications/:id/abandon', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postAbandonTracePublication);
 
 // Admin management (#49). Reading the admin list and audit trail requires
 // step-up; grant/revoke additionally require admin.manage. The service writes
@@ -108,6 +118,14 @@ router.post('/chain/signing-keys/:publicKey/retire', requirePermission('chain.si
 // LLM canary diagnostics and admin control (#296, #398)
 router.get('/llm/canary', requirePermission('admin.read'), getLlmCanary);
 router.post('/llm/canary/demotion', requirePermission('agents.manage'), requireStepUp, setLlmModelDemotion);
+router.get('/trace-audit/foreign-copies', requirePermission('admin.read'), listForeignTraceCopies);
+router.post('/trace-audit/foreign-copies/:id/ack', requirePermission('admin.read'), requireStepUp, acknowledgeForeignTraceCopy);
+
+// #437: revokes a subscription and every unexpired entitlement token issued
+// against it. requirePermission + requireStepUp match the other refund.*
+// actions; idempotent() plus the conditional ACTIVE->REVOKED update make a
+// double click revoke exactly once.
+router.post('/subscriptions/:id/revoke', requirePermission('refund.approve'), requireStepUp, idempotent(), revokeSubscription);
 
 // Portfolio risk snapshots (#280)
 import { getRiskPortfolio, getRiskPortfolioHistory, runRiskPortfolio } from '../controllers/risk.controller';

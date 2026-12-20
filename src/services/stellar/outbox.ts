@@ -61,6 +61,8 @@ import {
 import { FeeSpendBudgetExceeded, releaseSpend, reserveSpend, settleLanded } from './fee-spend';
 import type { OperationClass } from './fees';
 import { decideExpiry, type ExpiryDecision } from './timebounds';
+import { classifyFailure } from './failures';
+import { readRpcSequence, withSourceAccount } from './sequence';
 
 export type OutboxStatus = 'BUILT' | 'SIGNED' | 'SUBMITTED' | 'PENDING' | 'SUCCESS' | 'FAILED' | 'EXPIRED';
 
@@ -669,6 +671,31 @@ export interface RecoveryStats {
   expired: number;
   handled: number;
   bumped: number;
+  rejected: number;
+  parked: number;
+  bumpRequested: number;
+}
+
+export type ResubmitRejectionDecision = 'FAIL' | 'PARK' | 'BUMP';
+
+/** Pure policy for a definitive RPC rejection of a persisted signed envelope. */
+export function decideResubmitRejection(input: {
+  txCode: string | null;
+  latestLedgerCloseTime: number | null;
+  maxTime: bigint | null;
+  sequenceConsumed?: boolean;
+  retentionCoversSubmission?: boolean;
+}): ResubmitRejectionDecision {
+  if (input.txCode === 'txInsufficientFee') {
+    return input.maxTime !== null && input.latestLedgerCloseTime !== null && input.latestLedgerCloseTime < Number(input.maxTime)
+      ? 'BUMP'
+      : 'PARK';
+  }
+  if (input.txCode === 'txBadSeq') {
+    return input.sequenceConsumed && input.retentionCoversSubmission ? 'FAIL' : 'PARK';
+  }
+  if (input.txCode === 'txTooEarly') return 'PARK';
+  return 'PARK';
 }
 
 function feePayerKeypair(deps: RecoverDeps): Keypair {
@@ -857,7 +884,7 @@ export async function settleLandedFees(
 export async function recoverRow(
   row: ChainTransactionRow,
   deps: RecoverDeps = {},
-  stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0 },
+  stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0, rejected: 0, parked: 0, bumpRequested: 0 },
 ): Promise<RecoveryStats> {
   const server = deps.server ?? rpcServer;
   const store = deps.store ?? prismaOutboxStore();
@@ -991,15 +1018,48 @@ export async function recoverRow(
         await store.transition(row.id, ['SIGNED'], 'SUBMITTED', { submitLedger: resp.latestLedger ?? null });
         stats.resubmitted++;
       } else if (resp.status === 'ERROR') {
-        // tx_bad_seq (or any decoded rejection) means this envelope can never land.
-        const moved = await completeOutboxRow(
-          row,
-          { status: 'FAILED', error: 'rejected on resubmit' },
-          { transition: { from: ['SIGNED'], to: 'FAILED', patch: { error: 'rejected on resubmit' } }, store: deps.store, lease: deps.lease, assertLease: deps.leaseAssert },
-        );
-        if (moved) {
-          await releaseSpend(moved.id).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not release rejected fee reservation'));
-          stats.handled++;
+        const classified = classifyFailure({ contract: (row.contract ?? 'treasury') as BindingContract, send: resp });
+        const code = classified.txCode;
+        const retentionCoversSubmission = row.submitLedger != null && num((lastResp as RetentionFields).oldestLedger) !== null
+          && row.submitLedger >= num((lastResp as RetentionFields).oldestLedger)!;
+        let sequenceConsumed = false;
+        if (code === 'txBadSeq' && row.source && row.sequence != null) {
+          try {
+            sequenceConsumed = await withSourceAccount(row.source, async (ctx) => {
+              await ctx.resync('bad-sequence');
+              return (await readRpcSequence(row.source!)) > BigInt(row.sequence!);
+            });
+          } catch { /* inability to prove consumption parks the signed row */ }
+        }
+        const decision = decideResubmitRejection({
+          txCode: code,
+          latestLedgerCloseTime: num((lastResp as RetentionFields).latestLedgerCloseTime),
+          maxTime: row.maxTime,
+          sequenceConsumed,
+          retentionCoversSubmission,
+        });
+        if (decision === 'FAIL') {
+          const error = code ?? 'RPC_REJECTED';
+          const moved = await completeOutboxRow(row, { status: 'FAILED', error }, {
+            transition: { from: ['SIGNED'], to: 'FAILED', patch: { error } }, store: deps.store, lease: deps.lease, assertLease: deps.leaseAssert,
+          });
+          if (moved) {
+            stats.rejected++;
+            stats.handled++;
+            await releaseSpend(moved.id).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not release rejected fee reservation'));
+          }
+        } else {
+          const error = `resubmit rejected (${code ?? 'unknown'}); ${decision.toLowerCase()}`;
+          if (decision === 'BUMP') {
+            const moved = await store.transition(row.id, ['SIGNED'], 'SUBMITTED', {
+              submitLedger: (resp as { latestLedger?: number }).latestLedger ?? null,
+              error,
+            });
+            if (moved) stats.bumpRequested++;
+          } else {
+            await store.recordError(row.id, error);
+            stats.parked++;
+          }
         }
       }
       // TRY_AGAIN_LATER: leave SIGNED; the next pass retries.
@@ -1033,7 +1093,7 @@ export async function recoverInFlight(deps: RecoverDeps = {}): Promise<RecoveryS
   const store = deps.lease && !FENCED_STORES.has(baseStore)
     ? fencedOutboxStore(baseStore, deps.lease, deps.leaseAssert)
     : baseStore;
-  const stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0 };
+  const stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0, rejected: 0, parked: 0, bumpRequested: 0 };
   const now = deps.now ? new Date(deps.now() * 1000) : new Date();
   const leaseNow = PRISMA_STORES.has(baseStore) ? await dbNow(deps.leaseDb) : undefined;
   const leaseOpts: RowLeaseOptions = { store: baseStore, now: leaseNow, db: deps.leaseDb };

@@ -22,7 +22,7 @@ import { chainWriteProbes } from './chain-write-health.service';
 
 export { isChainWriter, chainWritesStatus } from './chain-write-health.service';
 
-export type ProbeName = 'database' | 'redis' | 'rpc' | 'indexer' | 'pricing' | 'outbox' | 'signers' | 'channels';
+export type ProbeName = 'database' | 'redis' | 'rpc' | 'indexer' | 'pricing' | 'outbox' | 'signers' | 'channels' | 'trace_publications';
 
 export type ProbeState = 'ok' | 'degraded' | 'failing';
 
@@ -197,6 +197,18 @@ export const defaultProbes: Probe[] = [
       return fresh ? { ok: true, detail } : { ok: false, detail, error: 'price_source_stale' };
     },
   },
+  {
+    name: 'trace_publications',
+    async run() {
+      const [count, oldest] = await Promise.all([
+        prisma.tracePublication.count({ where: { status: 'FAILED' } }),
+        prisma.tracePublication.findFirst({ where: { status: 'FAILED' }, orderBy: { failedAt: 'asc' }, select: { failedAt: true } }),
+      ]);
+      const ageMs = oldest?.failedAt ? Date.now() - oldest.failedAt.getTime() : 0;
+      const degraded = count > config.TRACE_PUBLISH_FAILED_WARN || ageMs > 24 * 60 * 60_000;
+      return { ok: true, state: degraded ? 'degraded' : 'ok', detail: { count, oldestAgeMs: ageMs } };
+    },
+  },
   ...chainWriteProbes(),
 ];
 
@@ -214,6 +226,7 @@ export const health = createHealthService({
     outbox: config.HEALTH_CRITICAL.includes('outbox'),
     signers: config.HEALTH_CRITICAL.includes('signers'),
     channels: config.HEALTH_CRITICAL.includes('channels'),
+    trace_publications: false,
   },
   maxLoopDelayMs: config.LIVENESS_MAX_LOOP_DELAY_MS,
 });

@@ -28,12 +28,19 @@ export function notifyCopyTradeConfirmed(
   verified: boolean,
 ): void {
   if (!copyTrade.userId) return;
+  // Frontend contract (#413): txHash is lowercase 64-hex and status is CONFIRMED or EXECUTED.
+  const txHash = copyTrade.txHash ? copyTrade.txHash.toLowerCase() : null;
+  if (!txHash || !/^[a-f0-9]{64}$/.test(txHash) || !['CONFIRMED', 'EXECUTED'].includes(copyTrade.status)) {
+    logger.warn({ copyTradeId: copyTrade.id, status: copyTrade.status }, 'COPY_TRADE_CONFIRMED skipped: invalid payload');
+    return;
+  }
   notifyUser(copyTrade.userId, 'COPY_TRADE_CONFIRMED', {
     copyTradeId: copyTrade.id,
-    txHash: copyTrade.txHash ?? null,
+    txHash,
     outerTxHash: copyTrade.outerTxHash ?? null,
     status: copyTrade.status,
     verified,
+    confirmedAt: new Date().toISOString(),
   });
 }
 

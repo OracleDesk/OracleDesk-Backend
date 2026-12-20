@@ -164,7 +164,7 @@ export interface TraderEnv {
   signals(now: Date, signal?: AbortSignal): Promise<AggregatedSignals>;
   /** P&L of positions closed since `t`, for the daily drawdown check. */
   closedPnlSince(t: Date): Promise<bigint[]>;
-  forecast(m: MarketView, s: AggregatedSignals): Promise<Forecast | null>;
+  forecast(m: MarketView, s: AggregatedSignals, signal?: AbortSignal): Promise<Forecast | null>;
   /** Marks open positions to market from the latest reserves (#78); a backtest values its own pools. */
   markToMarket?(): Promise<void>;
   stopLoss(position: PositionView): Promise<{ shouldClose: boolean; reason?: string }>;
@@ -306,9 +306,9 @@ export function prodTraderEnv(): TraderEnv {
 
     // An independent estimate (#75): the forecaster never sees the price. The
     // old code echoed the price through calculateProbability, so edge was 0.
-    async forecast(market, signals) {
+    async forecast(market, signals, signal) {
       if (!market.question) return null;
-      const result = await forecastMarket(market as ForecastMarket, signals, forecastSession);
+      const result = await forecastMarket(market as ForecastMarket, signals, forecastSession, { signal });
       if (!result) return null;
       return {
         p: result.forecast.p,

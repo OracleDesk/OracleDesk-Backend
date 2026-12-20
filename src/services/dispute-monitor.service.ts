@@ -30,6 +30,7 @@ import { fetchIpfsBytes } from './ipfs.service';
 import { agentSigner, baseOptions, readClients, ResolverClient, rpcServer } from './stellar/clients';
 import { contractErrorName } from './stellar/errors';
 import { resolverState } from './chain.service';
+import { assessResolverIndependence, controlledKeys } from './resolver-policy.service';
 
 export type Verdict = 'PENDING' | 'AGREE' | 'DISAGREE' | 'INSUFFICIENT' | 'ERROR';
 
@@ -255,8 +256,9 @@ function buildAlert(review: DisputeReview, market: Market | null, level: AlertLe
 }
 
 function isSoleAgentSigner(spec: { signers: string[]; threshold: number } | null): boolean {
-  if (!spec || spec.threshold !== 1 || spec.signers.length !== 1) return false;
-  return spec.signers[0] === agentSigner().publicKey;
+  if (!spec) return false;
+  const assessment = assessResolverIndependence({ kind: 'signers', signers: spec.signers, threshold: spec.threshold, disputeWindow: 0 }, controlledKeys(), 1);
+  return assessment.verdict === 'agent_sole' || assessment.verdict === 'agent_majority';
 }
 
 /** Sends whatever alerts this review currently requires. */

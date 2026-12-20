@@ -13,9 +13,18 @@ export interface ThrottleOptions {
   schedule?: (fn: () => void, ms: number) => unknown;
 }
 
+export type HandleResult = 'emitted' | 'buffered' | 'dropped';
+
+/** Called after a coalesced MARKET_PRICE has been emitted (#395). */
+export interface PriceEmittedHooks {
+  onPriceEmitted(marketKey: string, mark: { ledger: number; eventId: string }): void;
+}
+
 export interface MarketPricePayload {
   onChainMarketId: string;
   marketId: string | null;
+  /** Set on emit: false when `marketId` is the `chain:<onChainMarketId>` placeholder (#413). */
+  marketKnown?: boolean;
   priceYesBps: number;
   ledger: number;
   eventId: string;
@@ -33,6 +42,7 @@ export class SocketThrottle {
   private lastEmittedAt = new Map<string, number>();
   private lastEmittedLedger = new Map<string, number>();
   private lagging = false;
+  private priceHooks: PriceEmittedHooks | null = null;
 
   private coalescedCount = 0;
   private droppedHistoricalCount = 0;
@@ -46,6 +56,10 @@ export class SocketThrottle {
     this.schedule = opts.schedule ?? ((fn, ms) => setTimeout(fn, ms));
   }
 
+  public setPriceHooks(hooks: PriceEmittedHooks | null): void {
+    this.priceHooks = hooks;
+  }
+
   private incrementEmitted(event: string): void {
     this.emittedCounts[event] = (this.emittedCounts[event] ?? 0) + 1;
   }
@@ -53,8 +67,8 @@ export class SocketThrottle {
   public handle(
     event: string,
     payload: any,
-    meta: { live: boolean; ledger: number; marketKey: string | null },
-  ): void {
+    meta: { live: boolean; ledger: number; marketKey: string | null; priceOnly?: boolean },
+  ): HandleResult {
     // The indexer marks an event live only when it is within
     // SOCKET_LIVE_LEDGER_LAG of the RPC tip (#291). Every lagging -> live
     // transition produces exactly one CATCHUP_COMPLETE for the clients.
@@ -75,7 +89,7 @@ export class SocketThrottle {
 
     if (!meta.live && this.opts.dropHistorical && event !== 'CATCHUP_COMPLETE') {
       this.droppedHistoricalCount++;
-      return;
+      return 'dropped';
     }
 
     if (event === 'TRADE_EXECUTED') {
@@ -122,29 +136,33 @@ export class SocketThrottle {
         }
       }
 
-      // Emit trade itself to realtime:full room
-      this.sink.emit('TRADE_EXECUTED', payload, {
-        volatile: this.opts.tradeVolatile,
-        room: 'realtime:full',
-      });
-      this.incrementEmitted('TRADE_EXECUTED');
-      return;
+      // Emit trade itself to realtime:full room. A price-only replay (#395)
+      // re-buffers the price after a leader handover without re-sending the frame.
+      if (!meta.priceOnly) {
+        this.sink.emit('TRADE_EXECUTED', payload, {
+          volatile: this.opts.tradeVolatile,
+          room: 'realtime:full',
+        });
+        this.incrementEmitted('TRADE_EXECUTED');
+      }
+      return this.pendingPrices.has(marketKey) ? 'buffered' : 'emitted';
     }
 
     if (event === 'REASONING_PUBLISHED') {
       this.sink.emit('REASONING_PUBLISHED', payload, { volatile: false });
       this.incrementEmitted('REASONING_PUBLISHED');
-      return;
+      return 'emitted';
     }
 
     if (event === 'CATCHUP_COMPLETE') {
       this.sink.emit('CATCHUP_COMPLETE', payload, { volatile: false });
       this.incrementEmitted('CATCHUP_COMPLETE');
-      return;
+      return 'emitted';
     }
 
     this.sink.emit(event, payload, { volatile: false });
     this.incrementEmitted(event);
+    return 'emitted';
   }
 
   private flushMarket(marketKey: string): void {
@@ -156,8 +174,16 @@ export class SocketThrottle {
     this.lastEmittedAt.set(marketKey, this.now());
     this.lastEmittedLedger.set(marketKey, update.ledger);
 
-    this.sink.emit('MARKET_PRICE', update, { volatile: false });
+    // Frontend requires a non-empty marketId (#413): fall back to a namespaced chain placeholder.
+    const marketId = update.marketId ?? null;
+    const payload: MarketPricePayload = {
+      ...update,
+      marketId: marketId ?? `chain:${update.onChainMarketId}`,
+      marketKnown: marketId !== null,
+    };
+    this.sink.emit('MARKET_PRICE', payload, { volatile: false });
     this.incrementEmitted('MARKET_PRICE');
+    this.priceHooks?.onPriceEmitted(marketKey, { ledger: update.ledger, eventId: update.eventId });
   }
 
   private clearScheduledTimer(marketKey: string): void {

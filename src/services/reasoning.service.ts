@@ -15,7 +15,7 @@ import type {
 } from '../types';
 import { now as clockNow } from '../lib/clock';
 import { AppError } from '../middlewares/error.middleware';
-import { buildTraceDoc, type TraceDocV1 } from '../schemas/trace';
+import { buildTraceDocV2, type TraceDocV2 } from '../schemas/trace';
 import { newId } from '../lib/context';
 
 // The hedge-condition schema lives in src/lib/llm-schema.ts; re-exported here.
@@ -38,8 +38,9 @@ export { traceReasoningSchema };
 export async function generateReasoningTrace(
   input: TraceInput,
   ctx: CallContext = { purpose: 'trace_hedge', priority: 'cron' },
-  opts: { upstreamProvenance?: ProvenanceEntry[] } = {},
+  opts: { upstreamProvenance?: ProvenanceEntry[]; signal?: AbortSignal } = {},
 ) {
+  opts.signal?.throwIfAborted();
   const edge = calculateEdge(input.probabilityEstimate, input.marketProbability);
   // A forecast-driven decision (#75) already has a calibrated interval; the
   // jackknife over sourcesUsed would only echo the signals' rawValues.
@@ -47,14 +48,14 @@ export async function generateReasoningTrace(
     ? input.confidenceInterval
     : calculateConfidenceInterval(input.sourcesUsed, input.probabilityEstimate);
 
-  const hedgeConditions = await generateHedgeConditions(input, edge, ci, ctx);
+  const hedgeConditions = await generateHedgeConditions(input, edge, ci, ctx, opts.signal);
 
   // Upstream first (the proposal precedes the hedge call). Throws on anything
   // canonicalJson would encode differently from the contracts repo.
   const provenance = buildTraceProvenance([...(opts.upstreamProvenance ?? []), hedgeConditions.provenance]);
 
   const traceId = newId('req');
-  const traceDoc: TraceDocV1 = buildTraceDoc({
+  const traceDoc: TraceDocV2 = buildTraceDocV2({
     traceId,
     agentType: input.agentType,
     decisionType: input.decisionType,
@@ -70,6 +71,13 @@ export async function generateReasoningTrace(
     betSizeUsdc:         input.betSizeUsdc,
     hedgeConditions:     hedgeConditions.conditions,
     agentWallet:         input.agentWallet,
+    provenance: provenance as unknown as TraceDocV2['provenance'],
+    forecast: input.forecast as Record<string, unknown> | null ?? null,
+    sizing: null,
+    seedPolicy: input.seedPolicy as Record<string, unknown> | null ?? null,
+    correlation: null,
+    corroboration: null,
+    hedgePredicates: (input as any).hedgePredicates ?? null,
   });
 
   // The free preview names the source and headline only; links and ids are
@@ -199,6 +207,7 @@ async function generateHedgeConditions(
   edge:  number,
   ci:    ConfidenceInterval,
   ctx:   CallContext,
+  signal?: AbortSignal,
 ): Promise<{
   conditions: string[];
   reasoning: string;
@@ -248,6 +257,7 @@ async function generateHedgeConditions(
       {
         maxTokens: 1024,
         ctx,
+        signal,
         task: 'hedge_conditions',
         prompt: { id: hedgeConditionsV1.id, version: hedgeConditionsV1.version, hash: hedgeConditionsV1.contentHash },
       },

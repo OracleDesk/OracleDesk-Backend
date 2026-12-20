@@ -19,6 +19,7 @@
  *   never hand-written XDR decoding.
  */
 import { anchorRefs } from './pin-ledger.service';
+import { isOurAgent } from './agent-identity.service';
 import { rpc, xdr } from '@stellar/stellar-sdk';
 import type { Spec } from '@stellar/stellar-sdk/contract';
 import { Prisma } from '@prisma/client';
@@ -374,6 +375,7 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
         : Buffer.from(p.trace_hash).toString('hex');
     const onChainTraceId = BigInt(p.trace_id);
     const onChainMarketId = BigInt(p.market_id);
+    const agent = String(p.agent ?? '');
     const trace = await prisma.reasoningTrace.findFirst({
       where: {
         traceHash,
@@ -381,6 +383,17 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
       },
       select: { id: true, marketId: true, onChainTraceId: true },
     });
+    if (trace && !isOurAgent(agent)) {
+      await prisma.foreignTraceCopy.upsert({
+        where: { id: event.id },
+        create: {
+          id: event.id, traceId: trace.id, onChainTraceId, onChainMarketId, agent,
+          traceHash, ledger: event.ledger, txHash: event.txHash,
+        },
+        update: {},
+      });
+      return;
+    }
     if (trace && (trace.onChainTraceId === null || trace.onChainTraceId === onChainTraceId)) {
       // The event's trace_hash equals our stored traceHash, which is exactly
       // what verification means for our own traces (#131). RPC reports a
@@ -627,6 +640,7 @@ export async function publicEventFor(event: DecodedEvent): Promise<PublicEvent |
     const traceHash =
       typeof p.trace_hash === 'string' ? p.trace_hash : Buffer.from(p.trace_hash).toString('hex');
     const onChainMarketId = BigInt(p.market_id);
+    if (!isOurAgent(String(p.agent ?? ''))) return null;
     const trace = await prisma.reasoningTrace.findFirst({
       where: { traceHash, market: { onChainMarketId } },
       select: { id: true },
@@ -640,7 +654,6 @@ export async function publicEventFor(event: DecodedEvent): Promise<PublicEvent |
         traceId: trace?.id ?? null,
         agent: p.agent,
         action: p.action,
-        ipfsCid: p.ipfs_cid,
         traceHash,
         txHash: event.txHash,
         ledger: event.ledger,

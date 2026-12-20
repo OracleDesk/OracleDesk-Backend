@@ -36,7 +36,7 @@ import {
 import { claimTransferEvents } from './payment-claims.service';
 import { verifyUsdcTransfer, type VerifiedTransfer } from './payment-verification.service';
 
-export const RECEIPT_VERSION = 1;
+export const RECEIPT_VERSION = 2;
 export const RECEIPT_TYP = 'application/oracledesk-receipt+json';
 
 export interface ReceiptEventRef {
@@ -72,6 +72,11 @@ export interface ReceiptDocumentV1 {
   keyId: string;
   issuedAt: string;
 }
+export interface ReceiptDocumentV2 extends Omit<ReceiptDocumentV1, 'version'> {
+  version: 2;
+  eventIndexScheme: 'op-events-v1';
+}
+export type ReceiptDocument = ReceiptDocumentV1 | ReceiptDocumentV2;
 
 export function getReceiptKeySet(): EntitlementKeySet {
   let currentValue: string | undefined;
@@ -102,7 +107,7 @@ export function toDetachedJws(compactJws: string): string {
 }
 
 export function signReceiptDocument(
-  doc: ReceiptDocumentV1,
+  doc: ReceiptDocument,
   key: EntitlementKey,
 ): { compactJws: string; detachedJws: string } {
   if (!key.privateKey) {
@@ -123,8 +128,8 @@ export function signReceiptDocument(
 export function verifyReceiptJws(
   jws: string,
   keySet: EntitlementKeySet = getReceiptKeySet(),
-  detachedDocument?: ReceiptDocumentV1,
-): ReceiptDocumentV1 {
+  detachedDocument?: ReceiptDocument,
+): ReceiptDocument {
   const parts = jws.trim().split('.');
   if (parts.length !== 3 || !parts[0] || !parts[2]) {
     throw new AppError(400, 'INVALID_RECEIPT_JWS', 'Malformed receipt JWS');
@@ -171,15 +176,16 @@ export function verifyReceiptJws(
     throw new AppError(401, 'INVALID_RECEIPT_SIGNATURE', 'Receipt signature verification failed');
   }
 
-  let doc: ReceiptDocumentV1;
+  let doc: ReceiptDocument;
   try {
-    doc = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as ReceiptDocumentV1;
+    doc = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as ReceiptDocument;
   } catch {
     throw new AppError(400, 'INVALID_RECEIPT_DOCUMENT', 'Invalid receipt payload JSON');
   }
 
   if (
-    doc.version !== RECEIPT_VERSION ||
+    (doc.version !== 1 && doc.version !== 2) ||
+    (doc.version === 2 && (doc as ReceiptDocumentV2).eventIndexScheme !== 'op-events-v1') ||
     !doc.receiptId ||
     !doc.txHash ||
     !doc.userId ||
@@ -215,7 +221,7 @@ export interface IssueReceiptParams {
 export async function issueReceiptInTx(
   tx: Prisma.TransactionClient,
   params: IssueReceiptParams,
-): Promise<{ id: string; receiptId: string; keyId: string; document: ReceiptDocumentV1; jws: string }> {
+): Promise<{ id: string; receiptId: string; keyId: string; document: ReceiptDocumentV2; jws: string }> {
   const keySet = params.keySet ?? getReceiptKeySet();
   const key = keySet.current;
   const receiptId = params.receiptId ?? crypto.randomUUID();
@@ -229,12 +235,13 @@ export async function issueReceiptInTx(
     to: t.to,
     amountRaw: t.amount.toString(),
     opIndex: t.opIndex ?? 0,
-    eventIndex: t.eventIndex ?? 0,
+    eventIndex: t.eventIndex,
     toMuxedId: t.toMuxedId,
   }));
 
-  const doc: ReceiptDocumentV1 = {
-    version: 1,
+  const doc: ReceiptDocumentV2 = {
+    version: 2,
+    eventIndexScheme: 'op-events-v1',
     receiptId,
     type: params.type,
     userId: params.userId,
@@ -337,7 +344,7 @@ export interface RedeemResult {
  * Re-grants a purchase from a signed receipt after a DB restore or row loss.
  */
 export async function redeemReceipt(
-  params: { jws: string; document?: ReceiptDocumentV1; requesterUserId?: string },
+  params: { jws: string; document?: ReceiptDocument; requesterUserId?: string },
   deps: RedeemDeps = {},
 ): Promise<RedeemResult> {
   const keySet = deps.keySet ?? getReceiptKeySet();
@@ -370,6 +377,7 @@ export async function redeemReceipt(
 
   // Verify against chain where chain still remembers the transfer
   let chainVerified = false;
+  let chainTransfer: VerifiedTransfer | null = null;
   const verifyFn = deps.verifyChain ?? verifyUsdcTransfer;
   try {
     const verified = await verifyFn({
@@ -379,6 +387,7 @@ export async function redeemReceipt(
       to: doc.recipient || PAYMENTS_RECIPIENT,
       minAmount: BigInt(doc.amountRaw),
     });
+    chainTransfer = verified;
     if (verified.ledger !== doc.ledger) {
       throw new AppError(400, 'RECEIPT_CHAIN_MISMATCH', 'Receipt ledger does not match on-chain transaction');
     }
@@ -393,6 +402,20 @@ export async function redeemReceipt(
       throw err;
     }
     // Chain history pruned past retention window; proceed on valid Ed25519 signature.
+  }
+
+  let claimEvents = doc.events;
+  if (doc.version === 1) {
+    if (!chainTransfer) throw new AppError(409, 'RECEIPT_REDEEM_UNVERIFIABLE', 'Legacy receipt transfer indices cannot be verified');
+    const available = [...chainTransfer.transfers];
+    claimEvents = doc.events.map((event) => {
+      const index = available.findIndex((transfer) => transfer.contractId === event.contractId &&
+        transfer.from === event.from && transfer.to === event.to && transfer.amount.toString() === event.amountRaw &&
+        (transfer.opIndex ?? 0) === event.opIndex);
+      if (index < 0) throw new AppError(409, 'RECEIPT_REDEEM_UNVERIFIABLE', 'Legacy receipt events do not match current transaction facts');
+      const [transfer] = available.splice(index, 1);
+      return { ...event, eventIndex: transfer.eventIndex };
+    });
   }
 
   return withAdvisoryLocksWait(
@@ -454,6 +477,7 @@ export async function redeemReceipt(
           metadata: {
             redeemedFromReceipt: doc.receiptId,
             chainVerified,
+            verifiedVia: chainTransfer?.source ?? (chainVerified ? 'rpc' : 'receipt'),
             startsAt: startsAt.toISOString(),
             endsAt: endsAt.toISOString(),
           } as object,
@@ -467,7 +491,7 @@ export async function redeemReceipt(
           userId: doc.userId,
           paymentEventId: pe.id,
           totalAmountRaw: amountRaw,
-          transfers: doc.events.map((e) => ({
+          transfers: claimEvents.map((e) => ({
             opIndex: e.opIndex,
             eventIndex: e.eventIndex,
             amount: BigInt(e.amountRaw),

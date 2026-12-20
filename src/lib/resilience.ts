@@ -13,7 +13,8 @@ export type Dependency =
   | 'llm'
   | 'ipfs-pin'
   | 'ipfs-fetch'
-  | 'datasource';
+  | 'datasource'
+  | 'history-read';
 
 export interface ClassPolicy {
   weight: number;
@@ -94,6 +95,8 @@ export function getDefaultTimeout(dep: Dependency): number {
       return config.TIMEOUT_IPFS_FETCH_MS;
     case 'datasource':
       return config.TIMEOUT_DATASOURCE_MS;
+    case 'history-read':
+      return config.TIMEOUT_HISTORY_READ_MS;
   }
 }
 
@@ -189,6 +192,7 @@ const DEPENDENCIES: readonly Dependency[] = [
   'ipfs-pin',
   'ipfs-fetch',
   'datasource',
+  'history-read',
 ] as const;
 
 const classPolicyPatchSchema = z
@@ -715,6 +719,7 @@ function buildBulkheads(): Record<Dependency, Bulkhead> {
     'rpc-confirm': config.BULKHEAD_RPC_CONFIRM,
     'rpc-events': config.BULKHEAD_RPC_EVENTS,
     'datasource': config.BULKHEAD_DATASOURCE,
+    'history-read': config.BULKHEAD_HISTORY_READ,
   };
 
   const result = {} as Record<Dependency, Bulkhead>;

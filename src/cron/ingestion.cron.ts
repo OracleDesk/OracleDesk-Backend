@@ -4,6 +4,7 @@ import { reconcileUnresolvedAttempts } from '../services/market-idempotency.serv
 import { config } from '../config';
 import { logger } from '../lib/logger';
 import { resumeIncomplete } from '../services/market-saga.service';
+import { expireReservations } from '../services/market-reservation.service';
 import { getRunningCycleIdForJob, scheduleJob } from './registry';
 
 /** Returns the current in-progress ingestion cycle id, or null if no cycle is running. */
@@ -39,5 +40,12 @@ export function startIngestionCron(): void {
   scheduleJob('saga-resume', async () => {
     const resumed = await resumeIncomplete();
     return { outcome: 'SUCCESS', counters: { resumed } };
+  });
+
+  // Reservation expiry (#493): HELD rows past their lease become EXPIRED.
+  // Idempotent with the expiry run inside reserveProposal's lock.
+  scheduleJob('reservation-expiry', async () => {
+    const expired = await expireReservations();
+    return { outcome: 'SUCCESS', counters: { expired } };
   });
 }

@@ -289,6 +289,9 @@ export function parseLoginIdentity(address: unknown, memo?: unknown): LoginIdent
     // Re-encode from the parsed account (never upper-case) so the id and the
     // canonical M… string are taken from StrKey, not from the raw input.
     const muxed = MuxedAccount.fromAddress(address, '0');
+    if ((BigInt(muxed.id()) & (1n << 63n)) !== 0n) {
+      throw new AppError(400, 'SUBACCOUNT_ID_RESERVED', 'Muxed sub-account ids with the top bit set are reserved for payment intents');
+    }
     const account = muxed.baseAccount().accountId();
     const canonical = muxed.accountId();
     return { account, subId: muxed.id(), subIdKind: 'MUXED', challengeAccount: canonical, display: canonical };

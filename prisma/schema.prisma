@@ -66,6 +66,7 @@ enum CopyTradeStatus {
   FAILED
   CANCELLED
   EXPIRED
+  UNVERIFIED
 }
 
 enum PositionStatus {
@@ -135,8 +136,11 @@ enum GenerationJobStatus {
 
 enum GenerationRunState {
   STARTED
+  GATED
   SIGNALS_READY
   PROPOSED
+  VALIDATED
+  SEED_PLANNED
   MARKET_PERSISTED
   QUESTION_PINNED
   CHAIN_SUBMITTED
@@ -144,14 +148,11 @@ enum GenerationRunState {
   TRACE_PERSISTED
   TRACE_PINNED
   TRACE_PUBLISHED
+  TRACE_ENQUEUED
   COMPLETED
   SKIPPED
   NEEDS_ATTENTION
   CANCELLED
-  GATED
-  VALIDATED
-  SEED_PLANNED
-  TRACE_ENQUEUED
 }
 
 enum TraceAuditStatus {
@@ -163,7 +164,11 @@ enum TraceAuditStatus {
   UNLINKED_IN_DB
   NOT_ON_CHAIN
   FOREIGN_AGENT
+  /// Our trace hash was published on-chain by an agent that is not ours (#488).
+  FOREIGN_COPY
   ARCHIVED
+  FOREIGN_RUNTIME
+  SCHEMA_INVALID
 }
 
 /// Governance verdict returned by reasoning-registry `trace_verdict` (#306).
@@ -202,23 +207,23 @@ enum SubIdKind {
 /// unique so one pooled account can host many sub-users. `identityKey` is the
 /// unique login identity: `G…`, `G…#muxed:<id>` or `G…#memo:<id>`.
 model User {
-  id            String         @id @default(uuid())
+  id            String     @id @default(uuid())
   walletAddress String
   subId         String?
   subIdKind     SubIdKind?
-  identityKey   String         @unique
-  email         String?        @unique
-  createdAt     DateTime       @default(now())
-  updatedAt     DateTime       @updatedAt
+  identityKey   String     @unique
+  email         String?    @unique
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
 
-  subscriptions Subscription[]
-  copyTrades    CopyTrade[]
-  paymentEvents PaymentEvent[]
+  subscriptions     Subscription[]
+  copyTrades        CopyTrade[]
+  paymentEvents     PaymentEvent[]
   spendingAllowance SpendingAllowance?
-  refunds       Refund[]
+  refunds           Refund[]
   entitlementTokens EntitlementToken[]
-  x402Settlements X402Settlement[]
-  receipts       Receipt[]
+  x402Settlements   X402Settlement[]
+  receipts          Receipt[]
 
   @@index([walletAddress])
   @@map("users")
@@ -231,79 +236,80 @@ enum FinalitySource {
 
 /// AI-generated prediction markets, created on Stellar through the treasury contract
 model Market {
-  id                 String             @id @default(uuid())
-  question           String
-  category           MarketCategory
-  status             MarketStatus       @default(PENDING)
-  settlementCurrency SettlementCurrency @default(USDC)
+  id                   String                      @id @default(uuid())
+  question             String
+  dedupTokens          String[]                    @default([])
+  category             MarketCategory
+  status               MarketStatus                @default(PENDING)
+  settlementCurrency   SettlementCurrency          @default(USDC)
   /// CHECK: markets_initial_yes_prob_range (initialYesProb >= 0 AND initialYesProb <= 1)
-  initialYesProb     Float
+  initialYesProb       Float
   /// CHECK: markets_current_yes_prob_range (currentYesProb IS NULL OR (currentYesProb >= 0 AND currentYesProb <= 1))
-  currentYesProb     Float?
+  currentYesProb       Float?
   /// CHECK: markets_ci_shape (confidenceInterval is object with lower <= upper)
-  confidenceInterval Json               // { lower: Float, upper: Float }
-  expiryTimestamp    DateTime
-  resolutionOracle   String?
-  resolvedOutcome    Boolean?
-  resolvedAt         DateTime?
+  confidenceInterval   Json // { lower: Float, upper: Float }
+  expiryTimestamp      DateTime
+  resolutionOracle     String?
+  resolvedOutcome      Boolean?
+  resolvedAt           DateTime?
   /// CHECK: markets_min_liquidity_nonneg (minimumLiquidity >= 0)
-  minimumLiquidity   Float              @default(100)
+  minimumLiquidity     Float                       @default(100)
   /// CHECK: markets_total_liquidity_nonneg (totalLiquidity >= 0)
-  totalLiquidity     Float              @default(0)
+  totalLiquidity       Float                       @default(0)
   /// CHECK: markets_onchain_id_nonneg (onChainMarketId IS NULL OR onChainMarketId >= 0)
   /// market-core u64 market id. Serialised as a decimal string in JSON.
-  onChainMarketId    BigInt?            @unique
+  onChainMarketId      BigInt?                     @unique
   /// CHECK: markets_creation_tx_hash_format (creationTxHash IS NULL OR 64 hex chars)
-  creationTxHash     String?
+  creationTxHash       String?
   /// CHECK: markets_creation_inner_tx_hash_format (creationInnerTxHash IS NULL OR 64 hex chars)
   /// Inner (pre-fee-bump) hash of the creation transaction (#38).
-  creationInnerTxHash String?
+  creationInnerTxHash  String?
   /// CHECK: markets_seed_amount_raw_digits (seedAmountRaw IS NULL OR digits only)
   /// Seed liquidity in 7-decimal USDC base units.
-  seedAmountRaw      String?
+  seedAmountRaw        String?
   /// CHECK: markets_question_hash_format (questionHash IS NULL OR 64 hex chars)
   /// sha256 (hex) of the canonical question JSON pinned at metaUri.
-  questionHash       String?
-  metaUri            String?
+  questionHash         String?
+  metaUri              String?
   /// CHECK: markets_resolution_hash_format (resolutionHash IS NULL OR 64 hex chars)
   /// sha256(XDR(ResolutionSpec)) committed on-chain at creation (ADR 0001).
-  resolutionHash     String?
-  resolutionScheme   ResolutionScheme @default(LEGACY)
+  resolutionHash       String?
   /// Revealed preimage of resolutionHash, kept so it can be registered with the resolver.
-  resolutionSpec     Json?
+  resolutionSpec       Json?
+  resolverPolicy       Json?
   /// Seed policy inputs, bounds, binding constraint and expected LP loss (#82).
-  seedPolicy         Json?
+  seedPolicy           Json?
   /// Highest ledger whose chain state this row reflects; guards writes from the indexer and the reconciler (#83).
-  chainSyncedLedger  Int?
+  chainSyncedLedger    Int?
   /// Who made the market final: the indexed MarketResolved event, or a reconciler repair with an approximate resolvedAt (#469).
-  finalitySource     FinalitySource?
-  finalityLedger     Int?
-  lastReconciledAt   DateTime?          @db.Timestamptz(3)
+  finalitySource       FinalitySource?
+  finalityLedger       Int?
+  lastReconciledAt     DateTime?                   @db.Timestamptz(3)
   /// Resolvability block pinned in question document v2 (source id, URL, measurable, comparator, threshold, deadline, instructions). Null for markets created before #74.
-  resolutionDetails  Json?
+  resolutionDetails    Json?
   /// LlmProvenance of the call that proposed this market (#66). Null for older rows.
   generationProvenance Json?
   /// signals.id values that grounded the proposal (#463)
-  groundingSignalIds   String[] @default([])
+  groundingSignalIds   String[]                    @default([])
   /// Embedding of the normalised question (#69), vector(768). Read and written with raw SQL only.
-  questionEmbedding  Unsupported("vector(768)")?
+  questionEmbedding    Unsupported("vector(768)")?
   /// Model that produced questionEmbedding; vectors are compared only within one model.
-  embeddingModel     String?
-  createdAt          DateTime           @default(now())
-  updatedAt          DateTime           @updatedAt
+  embeddingModel       String?
+  createdAt            DateTime                    @default(now())
+  updatedAt            DateTime                    @updatedAt
 
   generationJob MarketGenerationJob? @relation("MarketGenerationJobMarket")
   generationRun MarketGenerationRun?
 
-  trades         Trade[]
-  positions      Position[]
-  hedgePositions Position[]          @relation("MarketHedgePositions")
-  reasoningTraces ReasoningTrace[]
+  trades              Trade[]
+  positions           Position[]
+  hedgePositions      Position[]             @relation("MarketHedgePositions")
+  reasoningTraces     ReasoningTrace[]
   attestationEvidence AttestationEvidence[]
-  copyTrades     CopyTrade[]
-  agentLogs      AgentLog[]
-  creationAttempt MarketCreationAttempt?
-  lpPosition      LpPosition?
+  copyTrades          CopyTrade[]
+  agentLogs           AgentLog[]
+  creationAttempt     MarketCreationAttempt?
+  lpPosition          LpPosition?
 
   @@index([status])
   @@index([category])
@@ -319,44 +325,70 @@ model Market {
 /// Fee and valuation fields remain nullable until the deployed market-core
 /// exposes the corresponding LP ledger entries.
 model LpPosition {
-  marketId          String   @id
-  onChainMarketId   BigInt   @unique
-  seedRaw           Decimal  @db.Decimal(39, 0)
+  marketId          String    @id
+  onChainMarketId   BigInt    @unique
+  seedRaw           Decimal   @db.Decimal(39, 0)
   openBps           Int
-  creatorYesRaw     Decimal  @db.Decimal(39, 0)
-  creatorNoRaw      Decimal  @db.Decimal(39, 0)
+  creatorYesRaw     Decimal   @db.Decimal(39, 0)
+  creatorNoRaw      Decimal   @db.Decimal(39, 0)
   protocolShareBps  Int?
-  lpFeesAccruedRaw  Decimal  @default(0) @db.Decimal(39, 0)
-  lpFeesOnChainRaw  Decimal? @db.Decimal(39, 0)
-  lpFeesClaimedRaw  Decimal  @default(0) @db.Decimal(39, 0)
-  markValueRaw      Decimal? @db.Decimal(39, 0)
-  settledValueRaw   Decimal? @db.Decimal(39, 0)
-  expectedLpLossRaw Decimal? @db.Decimal(39, 0)
-  status            String   @default("OPEN")
+  lpFeesAccruedRaw  Decimal   @default(0) @db.Decimal(39, 0)
+  lpFeesOnChainRaw  Decimal?  @db.Decimal(39, 0)
+  lpFeesClaimedRaw  Decimal   @default(0) @db.Decimal(39, 0)
+  markValueRaw      Decimal?  @db.Decimal(39, 0)
+  settledValueRaw   Decimal?  @db.Decimal(39, 0)
+  expectedLpLossRaw Decimal?  @db.Decimal(39, 0)
+  status            String    @default("OPEN")
   lastEventLedger   Int?
-  updatedAt         DateTime @updatedAt @db.Timestamptz(3)
+  /// Current LP role holder per the MarketCreated / LpTransferred chain (#417).
+  holder            String?
+  holderSinceLedger Int?
+  transferredOutAt  DateTime? @db.Timestamptz(3)
+  transferAckAt     DateTime? @db.Timestamptz(3)
+  transferAckBy     String?
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
 
-  market Market @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  market    Market       @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  transfers LpTransfer[]
 
   @@index([status])
   @@map("lp_positions")
 }
 
+/// One row per market-core `LpTransferred` event (#417); id is the chain_events id.
+model LpTransfer {
+  id              String   @id
+  marketId        String?
+  onChainMarketId BigInt
+  fromAddress     String
+  toAddress       String
+  ledger          Int
+  txHash          String
+  /// lpFeesAccruedRaw at the moment of transfer; the contract moves unclaimed fees with the role.
+  feesCarriedRaw  Decimal? @db.Decimal(39, 0)
+  createdAt       DateTime @default(now())
+
+  position LpPosition? @relation(fields: [marketId], references: [marketId], onDelete: Cascade)
+
+  @@index([onChainMarketId, ledger])
+  @@map("lp_transfers")
+}
+
 /// One row per market-core `FeesSweptTo` event (#450). `recipientMatches` is false
 /// when protocol fees went somewhere other than the treasury we expect.
 model MarketFeeSweep {
-  id               String   @id @default(uuid())
+  id                String   @id @default(uuid())
   /// chain_events id of the FeesSweptTo event; makes the projection idempotent.
-  eventId          String   @unique
-  onChainMarketId  BigInt
-  marketId         String?
-  recipient        String
+  eventId           String   @unique
+  onChainMarketId   BigInt
+  marketId          String?
+  recipient         String
   expectedRecipient String
-  recipientMatches Boolean
-  amountRaw        Decimal  @db.Decimal(39, 0)
-  ledger           Int
-  txHash           String?
-  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+  recipientMatches  Boolean
+  amountRaw         Decimal  @db.Decimal(39, 0)
+  ledger            Int
+  txHash            String?
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
 
   @@index([onChainMarketId])
   @@index([recipientMatches])
@@ -380,26 +412,44 @@ model MarketGenerationJob {
 }
 
 model MarketGenerationRun {
-  id            String            @id
+  id            String             @id
   trigger       String
   state         GenerationRunState @default(STARTED)
-  attempts      Int               @default(0)
+  attempts      Int                @default(0)
   nextAttemptAt DateTime?
   lockedBy      String?
   lockedUntil   DateTime?
-  inputs        Json?
-  outputs       Json              @default("{}")
-  marketId      String?           @unique
-  lastError     Json?
-  fence         Int               @default(0)
+  fence         Int                @default(0)
   cycleId       String?
-  createdAt     DateTime          @default(now())
-  updatedAt     DateTime          @updatedAt
+  inputs        Json?
+  outputs       Json               @default("{}")
+  marketId      String?            @unique
+  lastError     Json?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
 
   market Market? @relation(fields: [marketId], references: [id], onDelete: SetNull)
 
   @@index([state, nextAttemptAt])
   @@map("market_generation_runs")
+}
+
+model MarketReservation {
+  id              String   @id
+  cycleId         String
+  question        String
+  questionKey     String
+  category        MarketCategory
+  expiryTimestamp DateTime
+  embeddingModel  String?
+  embeddingVector Json?
+  status          String
+  marketId        String?  @unique
+  leaseUntil      DateTime
+  createdAt       DateTime @default(now())
+
+  @@index([status, leaseUntil])
+  @@map("market_reservations")
 }
 
 /// Individual trade executed by the Trader Agent
@@ -436,37 +486,27 @@ model ExternalTreasuryFill {
 }
 
 model Trade {
-  id           String         @id @default(uuid())
-  marketId     String
-  traceId      String?
-  direction    TradeDirection
-  status       TradeStatus    @default(PENDING)
+  id            String         @id @default(uuid())
+  marketId      String
+  traceId       String?
+  direction     TradeDirection
+  status        TradeStatus    @default(PENDING)
   /// CHECK: trades_amount_nonneg (amount >= 0)
-  amount       Float
-  amountRaw    Decimal?       @db.Decimal(39, 0)
-  collateralRaw Decimal?      @db.Decimal(39, 0)
-  sharesRaw    Decimal?       @db.Decimal(39, 0)
-  feeRaw       Decimal?       @db.Decimal(39, 0)
-  priceBps     Int?
-  fillPriceBps Int?
-  edgeBps      Int?
-  reserveYesRaw Decimal?      @db.Decimal(39, 0)
-  reserveNoRaw Decimal?      @db.Decimal(39, 0)
-  fillLedger   Int?
-  fillMismatch Json?
-  price        Float
-  edgeDetected Float
+  amount        Float
+  price         Float
+  edgeDetected  Float
   kellyFraction Float
-  txHash       String?
+  txHash        String?
   /// CHECK: trades_inner_tx_hash_format (innerTxHash IS NULL OR 64 hex chars)
   /// Inner (pre-fee-bump) hash; txHash is what appears on chain (#38).
-  innerTxHash  String?
-  builderFee   Float          @default(0)
-  errorMessage String?
-  executedAt   DateTime?
-  origin       TradeOrigin    @default(BACKEND)
-  createdAt    DateTime       @default(now())
-  updatedAt    DateTime       @updatedAt
+  innerTxHash   String?
+  builderFee    Float          @default(0)
+  errorMessage  String?
+  executedAt    DateTime?
+  origin        TradeOrigin    @default(BACKEND)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
   market     Market          @relation(fields: [marketId], references: [id], onDelete: Cascade)
   trace      ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: SetNull)
   position   Position?
@@ -480,52 +520,51 @@ model Trade {
 
 /// Tracks the open/closed lifecycle of an agent position
 model Position {
-  id           String         @id @default(uuid())
-  marketId     String
-  tradeId      String         @unique
-  traceId      String?
-  direction    TradeDirection
-  status       PositionStatus @default(OPEN)
+  id                    String         @id @default(uuid())
+  marketId              String
+  tradeId               String         @unique
+  traceId               String?
+  direction             TradeDirection
+  status                PositionStatus @default(OPEN)
   /// CHECK: positions_entry_price_range (entryPrice >= 0 AND entryPrice <= 1)
-  entryPrice   Float
-  entryPriceBps Int?
+  entryPrice            Float
   /// CHECK: positions_current_price_range (currentPrice IS NULL OR (currentPrice >= 0 AND currentPrice <= 1))
-  currentPrice Float?
-  size         Float
-  pnl          Float          @default(0)
+  currentPrice          Float?
+  size                  Float
+  pnl                   Float          @default(0)
   /// Outcome shares held, from agent_buy's result (i128 base units, #77/#78). Null: legacy row.
-  sharesRaw    Decimal?       @db.Decimal(39, 0)
+  sharesRaw             Decimal?       @db.Decimal(39, 0)
   /// Collateral paid for the shares still held (base units). Reduced pro rata by partial exits.
-  costBasisRaw Decimal?       @db.Decimal(39, 0)
-  feesPaidRaw  Decimal?       @db.Decimal(39, 0)
+  costBasisRaw          Decimal?       @db.Decimal(39, 0)
+  feesPaidRaw           Decimal?       @db.Decimal(39, 0)
   /// Collateral received from confirmed exits, and the PnL they realised.
-  realisedCollateralRaw Decimal @default(0) @db.Decimal(39, 0)
-  realisedPnlRaw        Decimal @default(0) @db.Decimal(39, 0)
+  realisedCollateralRaw Decimal        @default(0) @db.Decimal(39, 0)
+  realisedPnlRaw        Decimal        @default(0) @db.Decimal(39, 0)
   /// Mark to market (#78): mid price of the held outcome, mid value, value if sold now, and the latter minus cost.
-  markPriceBps       Int?
-  markValueRaw       Decimal?  @db.Decimal(39, 0)
-  liquidationValueRaw Decimal? @db.Decimal(39, 0)
-  unrealisedPnlRaw   Decimal?  @db.Decimal(39, 0)
-  markedAt           DateTime? @db.Timestamptz(3)
+  markPriceBps          Int?
+  markValueRaw          Decimal?       @db.Decimal(39, 0)
+  liquidationValueRaw   Decimal?       @db.Decimal(39, 0)
+  unrealisedPnlRaw      Decimal?       @db.Decimal(39, 0)
+  markedAt              DateTime?      @db.Timestamptz(3)
   /// indexed | rpc | estimated
-  valuationSource    String?
+  valuationSource       String?
   /// The pool could not absorb a sale of all shares, so liquidation value is 0.
-  illiquid           Boolean   @default(false)
-  hedgeMarketId String?
+  illiquid              Boolean        @default(false)
+  hedgeMarketId         String?
   /// Reasoning trace that led to the confirmed buy.
-  entryTraceId  String?
-  closedAt     DateTime?
-  closeReason  String?
-  origin       TradeOrigin    @default(BACKEND)
-  createdAt    DateTime       @default(now())
-  updatedAt    DateTime       @updatedAt
+  entryTraceId          String?
+  closedAt              DateTime?
+  closeReason           String?
+  origin                TradeOrigin    @default(BACKEND)
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
 
-  market      Market          @relation(fields: [marketId], references: [id], onDelete: Cascade)
-  predicates  PositionPredicate[]
-  hedgeMarket Market?         @relation("MarketHedgePositions", fields: [hedgeMarketId], references: [id], onDelete: SetNull)
-  trade       Trade           @relation(fields: [tradeId], references: [id], onDelete: Cascade)
-  trace       ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: SetNull)
-  exits       PositionExit[]
+  market             Market              @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  hedgeMarket        Market?             @relation("MarketHedgePositions", fields: [hedgeMarketId], references: [id], onDelete: SetNull)
+  trade              Trade               @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  trace              ReasoningTrace?     @relation(fields: [traceId], references: [id], onDelete: SetNull)
+  exits              PositionExit[]
+  positionPredicates PositionPredicate[]
 
   @@index([marketId])
   @@index([status])
@@ -591,40 +630,40 @@ model PositionExit {
 
 /// Execution quality & implementation shortfall per agent buy/sell (#295).
 model ExecutionReport {
-  id                   String         @id @default(uuid())
+  id                String         @id @default(uuid())
   /// BUY | SELL
-  kind                 String
-  tradeId              String?        @unique
-  positionExitId       String?        @unique
-  marketId             String
-  direction            TradeDirection
-  decisionLedger       Int?
-  decisionMidBps       Int?
-  slippageBoundBps     Int
+  kind              String
+  tradeId           String?        @unique
+  positionExitId    String?        @unique
+  marketId          String
+  direction         TradeDirection
+  decisionLedger    Int?
+  decisionMidBps    Int?
+  slippageBoundBps  Int
   /// Array of { attempt, quotedAt, quoteMidBps?, quotedOutRaw, boundRaw, quotedPriceBps }
-  quotes               Json           @default("[]")
-  quoteCount           Int            @default(0)
+  quotes            Json           @default("[]")
+  quoteCount        Int            @default(0)
   /// PENDING | CONFIRMED | SLIPPAGE_EXCEEDED | FAILED
-  status               String         @default("PENDING")
-  failureCode          String?
-  landedTxHash         String?
-  fillLedger           Int?
-  ledgerDelay          Int?
-  fillCollateralRaw    Decimal?       @db.Decimal(39, 0)
-  fillSharesRaw        Decimal?       @db.Decimal(39, 0)
-  fillFeeRaw           Decimal?       @db.Decimal(39, 0)
-  fillPriceBps         Int?
-  postReserveYesRaw    Decimal?       @db.Decimal(39, 0)
-  postReserveNoRaw     Decimal?       @db.Decimal(39, 0)
+  status            String         @default("PENDING")
+  failureCode       String?
+  landedTxHash      String?
+  fillLedger        Int?
+  ledgerDelay       Int?
+  fillCollateralRaw Decimal?       @db.Decimal(39, 0)
+  fillSharesRaw     Decimal?       @db.Decimal(39, 0)
+  fillFeeRaw        Decimal?       @db.Decimal(39, 0)
+  fillPriceBps      Int?
+  postReserveYesRaw Decimal?       @db.Decimal(39, 0)
+  postReserveNoRaw  Decimal?       @db.Decimal(39, 0)
   /// THIN | MEDIUM | DEEP | UNKNOWN
-  liquidityBucket      String?
-  delayBps             Int?
-  impactBps            Int?
-  feeBps               Int?
-  residualBps          Int?
-  totalShortfallBps    Int?
-  createdAt            DateTime       @default(now()) @db.Timestamptz(3)
-  updatedAt            DateTime       @updatedAt @db.Timestamptz(3)
+  liquidityBucket   String?
+  delayBps          Int?
+  impactBps         Int?
+  feeBps            Int?
+  residualBps       Int?
+  totalShortfallBps Int?
+  createdAt         DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime       @updatedAt @db.Timestamptz(3)
 
   @@index([marketId, createdAt])
   @@index([status, liquidityBucket])
@@ -684,62 +723,70 @@ model AgentControlHold {
 
 /// Structured AI reasoning trace for every decision
 model ReasoningTrace {
-  id                  String            @id @default(uuid())
-  marketId            String
-  agentType           AgentType
-  decisionType        String
-  sourcesUsed         Json              // Array<{ source, weight, signal }>
+  id                   String              @id @default(uuid())
+  marketId             String
+  agentType            AgentType
+  decisionType         String
+  sourcesUsed          Json // Array<{ source, weight, signal }>
   /// CHECK: reasoning_traces_prob_est_range (probabilityEstimate >= 0 AND probabilityEstimate <= 1)
-  probabilityEstimate Float
+  probabilityEstimate  Float
   /// CHECK: reasoning_traces_market_prob_range (marketProbability >= 0 AND marketProbability <= 1)
-  marketProbability   Float
-  edge                Float
+  marketProbability    Float
+  edge                 Float
   /// CHECK: reasoning_traces_ci_shape (confidenceInterval is object with lower <= upper)
-  confidenceInterval  Json              // { lower: Float, upper: Float }
-  betFraction         Float?
-  betSizeUsdc         Float?
-  hedgeConditions     Json?             // string[]
+  confidenceInterval   Json // { lower: Float, upper: Float }
+  betFraction          Float?
+  betSizeUsdc          Float?
+  hedgeConditions      Json? // string[]
   /// Machine-checkable hedge predicates (#302). Null on older traces.
-  hedgePredicates     Json?
+  hedgePredicates      Json?
   /// TraceProvenance embedded in the pinned payload (#66). Null for older traces.
-  provenance          Json?
-  agentWallet         String?
-  signature           String?
-  ipfsCid             String?
+  provenance           Json?
+  schemaFamily         String?
+  schemaVersion        Int?
+  agentWallet          String?
+  signature            String?
+  ipfsCid              String?
   /// CHECK: reasoning_traces_trace_hash_format (traceHash IS NULL OR 64 hex chars)
   /// sha256 (hex) of the exact bytes pinned to IPFS.
-  traceHash           String?
+  traceHash            String?
   /// CHECK: reasoning_traces_onchain_id_nonneg (onChainTraceId IS NULL OR onChainTraceId >= 0)
   /// reasoning-registry u64 trace id.
-  onChainTraceId      BigInt?           @unique
+  onChainTraceId       BigInt?             @unique
   /// CHECK: reasoning_traces_publish_tx_hash_format (publishTxHash IS NULL OR 64 hex chars)
-  publishTxHash       String?
+  publishTxHash        String?
   /// CHECK: reasoning_traces_publish_inner_tx_hash_format (publishInnerTxHash IS NULL OR 64 hex chars)
   /// Inner (pre-fee-bump) hash of the publish transaction (#38).
-  publishInnerTxHash  String?
+  publishInnerTxHash   String?
   /// Ledger seconds at which the registry published the trace (TracePublished.published_at) (#459).
-  publishedAtTs       BigInt?
-  publishedAt         DateTime?
+  publishedAtTs        BigInt?
+  publishedAt          DateTime?
   /// Agent that published the trace on-chain (TracePublished.agent) (#459).
-  publisherAgent      String?
-  verified            Boolean           @default(false)
-  isPublic            Boolean           @default(false)
-  previewSources      Json?             // First 2 sources (free preview)
-  lastAuditStatus     TraceAuditStatus?
-  lastAuditedAt       DateTime?
+  publisherAgent       String?
+  verified             Boolean             @default(false)
+  isPublic             Boolean             @default(false)
+  previewSources       Json? // First 2 sources (free preview)
+  lastAuditStatus      TraceAuditStatus?
+  lastAuditedAt        DateTime?
   /// Registry verdict (#467). verdictVersion only increments on a real change.
   verdict              String?
   verdictReason        String?
   verdictEffectiveFrom BigInt?
   verdictCheckedAt     DateTime?
-  verdictVersion       Int               @default(0)
-  executionState      TraceExecutionState @default(NOT_APPLICABLE)
-  retractedAt         DateTime?         @db.Timestamptz(3)
-  retractionReason    String?
-  createdAt           DateTime          @default(now())
-  updatedAt           DateTime          @updatedAt
+  verdictVersion       Int                 @default(0)
+  executionState       TraceExecutionState @default(NOT_APPLICABLE)
+  retractedAt          DateTime?           @db.Timestamptz(3)
+  retractionReason     String?
+  /// How the pinned bytes relate to the trace (#537). SEALED_V1: pinned bytes are the
+  /// oracledesk.trace.enc envelope and traceHash commits to them. PLAINTEXT_LEGACY marks
+  /// rows that predate sealing; the unlist script sets it on premium ones.
+  contentMode          TraceContentMode    @default(PLAINTEXT_LEGACY)
+  /// sha256 (hex) of the canonical plaintext when the pinned bytes are sealed (#537).
+  plaintextHash        String?             @db.VarChar(64)
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
 
-  market        Market         @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  market        Market            @relation(fields: [marketId], references: [id], onDelete: Cascade)
   trades        Trade[]
   positions     Position[]
   copyTrades    CopyTrade[]
@@ -747,7 +794,7 @@ model ReasoningTrace {
   paymentEvents PaymentEvent[]
   audits        TraceAudit[]
   publication   TracePublication?
-  traceCommit   TraceCommit?
+  traceKey      TraceKey?
 
   @@index([marketId])
   @@index([ipfsCid])
@@ -761,6 +808,50 @@ model ReasoningTrace {
   /// Retention (#73) keeps signals cited by a trace: `sourcesUsed @> [{"signalId": …}]`.
   @@index([sourcesUsed(ops: JsonbPathOps)], type: Gin)
   @@map("reasoning_traces")
+}
+
+enum TraceContentMode {
+  PLAINTEXT_LEGACY
+  ENCRYPTED
+  PLAINTEXT
+  SEALED_V1
+}
+
+/// Wrapped per-trace data key for a SEALED_V1 trace (#537). `kid` names the KEK that wraps
+/// `wrappedKey` (scripts/rewrap-trace-keys.ts moves it); the envelope header keeps the kid
+/// the key was first wrapped under.
+model TraceKey {
+  traceId       String    @id
+  kid           String
+  wrappedKey    Bytes
+  plaintextHash String    @db.VarChar(64)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  rotatedAt     DateTime? @db.Timestamptz(3)
+
+  trace ReasoningTrace @relation(fields: [traceId], references: [id], onDelete: Cascade)
+
+  @@map("trace_keys")
+}
+
+/// Another registered agent published the hash of one of our traces (#488). Never linked
+/// to the trace unless `wasLinked`, which marks history the repair script unlinked.
+model ForeignTraceCopy {
+  id              String    @id
+  traceId         String
+  onChainTraceId  BigInt
+  onChainMarketId BigInt
+  agent           String
+  traceHash       String
+  ledger          Int
+  txHash          String
+  wasLinked       Boolean   @default(false)
+  ackAt           DateTime? @db.Timestamptz(3)
+  ackBy           String?
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([agent])
+  @@index([traceId])
+  @@map("foreign_trace_copies")
 }
 
 /// Daily calibration metrics per slice (#68). Append-only; the API serves the latest computedAt.
@@ -807,6 +898,8 @@ model CopyTrade {
   confirmedAt          DateTime?
   failureCode          String?
   verificationAttempts Int             @default(0)
+  notifiedAt           DateTime?
+  sweepLeaseUntil      DateTime?
   expiresAt            DateTime?
   createdAt            DateTime        @default(now())
   updatedAt            DateTime        @updatedAt
@@ -826,29 +919,29 @@ model CopyTrade {
 
 /// Nanopayment subscription for trace access
 model Subscription {
-  id         String             @id @default(uuid())
-  userId     String
-  traceId    String?
-  type       SubscriptionType
-  status     SubscriptionStatus @default(ACTIVE)
+  id               String             @id @default(uuid())
+  userId           String
+  traceId          String?
+  type             SubscriptionType
+  status           SubscriptionStatus @default(ACTIVE)
   /// CHECK: subscriptions_amount_paid_nonneg (amountPaid >= 0)
-  amountPaid Float
-  currency   SettlementCurrency @default(USDC)
+  amountPaid       Float
+  currency         SettlementCurrency @default(USDC)
   /// CHECK: subscriptions_tx_hash_format (txHash IS NULL OR 64 hex chars)
-  txHash     String?            @unique
+  txHash           String?            @unique
   /// Ledger that contained the payment transaction (#54).
-  purchaseLedger Int?
+  purchaseLedger   Int?
   /// Ledger-close-anchored coverage window (#54). expiresAt is kept for
   /// backwards compatibility and always mirrors endsAt for new rows.
-  startsAt   DateTime?
-  endsAt     DateTime?
-  expiresAt  DateTime?
+  startsAt         DateTime?
+  endsAt           DateTime?
+  expiresAt        DateTime?
   /// Server-issued intent that settled this subscription (#52).
-  paymentIntentId String?       @unique
+  paymentIntentId  String?            @unique
   /// Set when the PASS_EXPIRING socket event was claimed for this pass (#94).
   expiryNotifiedAt DateTime?
-  createdAt  DateTime           @default(now())
-  updatedAt  DateTime           @updatedAt
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
 
   user  User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   trace ReasoningTrace? @relation(fields: [traceId], references: [id])
@@ -865,38 +958,38 @@ model Subscription {
 /// verifies the returned envelope byte-for-byte, submits it and confirms the
 /// on-chain transfer before marking the payment refunded.
 model Refund {
-  id              String             @id @default(uuid())
+  id                String             @id @default(uuid())
   /// Refundable at most once: one refund row per payment event.
-  paymentEventId  String             @unique
-  userId          String
+  paymentEventId    String             @unique
+  userId            String
   /// Original payment amount in 7-decimal base units. CHECK: digits only.
-  amountRaw       String
-  currency        SettlementCurrency @default(USDC)
-  status          RefundStatus       @default(REQUESTED)
-  reason          String
-  rejectionReason String?
+  amountRaw         String
+  currency          SettlementCurrency @default(USDC)
+  status            RefundStatus       @default(REQUESTED)
+  reason            String
+  rejectionReason   String?
   /// Base64 XDR of the simulated, unsigned SAC transfer.
-  unsignedXdr     String?
+  unsignedXdr       String?
   /// Hash of the exact prepared transaction body; signatures do not change it.
-  preparedHash    String?
+  preparedHash      String?
   preparedExpiresAt DateTime?
   /// Hash of the submitted transaction (unique: one refund per transaction).
-  submittedTxHash String?            @unique
-  ledger          Int?
-  error           String?
-  requestedBy     String
-  approvedBy      String?
-  preparedBy      String?
-  submittedBy     String?
-  requestedAt     DateTime           @default(now())
-  approvedAt      DateTime?
-  rejectedAt      DateTime?
-  preparedAt      DateTime?
-  submittedAt     DateTime?
-  confirmedAt     DateTime?
-  failedAt        DateTime?
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
+  submittedTxHash   String?            @unique
+  ledger            Int?
+  error             String?
+  requestedBy       String
+  approvedBy        String?
+  preparedBy        String?
+  submittedBy       String?
+  requestedAt       DateTime           @default(now())
+  approvedAt        DateTime?
+  rejectedAt        DateTime?
+  preparedAt        DateTime?
+  submittedAt       DateTime?
+  confirmedAt       DateTime?
+  failedAt          DateTime?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
 
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   paymentEvent PaymentEvent @relation(fields: [paymentEventId], references: [id], onDelete: Restrict)
@@ -1092,38 +1185,37 @@ model ChainEvent {
 
 // Event emitted for every payment transaction related to subscriptions and copy trading
 model PaymentEvent {
-  id            String             @id @default(uuid())
-  userId        String
+  id                   String             @id @default(uuid())
+  userId               String
   /// CHECK: payment_events_tx_hash_format (64 hex chars)
-  txHash        String             @unique
-  type          PaymentEventType
-  amount        Float
+  txHash               String             @unique
+  type                 PaymentEventType
+  amount               Float
   /// CHECK: payment_events_amount_raw_digits (amountRaw IS NULL OR digits only)
-  amountRaw     String?
-  fromAddress   String?
-  currency      SettlementCurrency @default(USDC)
-  status        PaymentEventStatus @default(PENDING)
-  traceId       String?
+  amountRaw            String?
+  fromAddress          String?
+  currency             SettlementCurrency @default(USDC)
+  status               PaymentEventStatus @default(PENDING)
+  traceId              String?
   /// Ledger / close time of the verified transfer (#53/#54).
-  ledger        Int?
-  ledgerCloseTime DateTime?
+  ledger               Int?
+  ledgerCloseTime      DateTime?
   /// Set when the verified amount exceeded the remaining spending approval.
-  allowanceOverage Boolean         @default(false)
-  allowanceOverageRaw Decimal?     @db.Decimal(39, 0)
+  allowanceOverage     Boolean            @default(false)
+  allowanceOverageRaw  Decimal?           @db.Decimal(39, 0)
   /// Server-issued intent that settled this payment (#52).
-  paymentIntentId String?          @unique
+  paymentIntentId      String?            @unique
   priceScheduleVersion Int?
-  metadata      Json?
-  createdAt     DateTime           @default(now())
-  confirmedAt   DateTime?
-  reconciled    Boolean            @default(false) // #56 reconciliation flag
-  
-  user  User            @relation(fields: [userId], references: [id], onDelete: Cascade)
-  trace ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: SetNull)
+  metadata             Json?
+  createdAt            DateTime           @default(now())
+  confirmedAt          DateTime?
+  reconciled           Boolean            @default(false) // #56 reconciliation flag
+
+  user   User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  trace  ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: SetNull)
   refund Refund?
 
   @@index([userId])
-
 }
 
 enum PaymentClaimChannel {
@@ -1144,10 +1236,13 @@ model PaymentClaim {
   amountRaw            String
   paymentEventId       String?
   x402SettlementTxHash String?
+  claimVersion         Int                 @default(1)
+  legacyResolved       Boolean             @default(false)
   createdAt            DateTime            @default(now()) @db.Timestamptz(3)
 
   @@unique([txHash, opIndex, eventIndex])
   @@index([txHash])
+  @@index([txHash, opIndex, claimVersion])
   @@index([userId])
   @@map("payment_claims")
 }
@@ -1184,29 +1279,29 @@ model Receipt {
 
 // User-defined spending approvals for nanopayment trace access
 model SpendingAllowance {
-  id            String             @id @default(uuid())
-  userId        String             @unique
+  id               String             @id @default(uuid())
+  userId           String             @unique
   /// CHECK: spending_allowances_daily_limit_nonneg (dailyLimit >= 0)
-  dailyLimit    Float
+  dailyLimit       Float
   /// CHECK: spending_allowances_per_trace_limit_nonneg (perTraceLimit >= 0)
-  perTraceLimit Float
+  perTraceLimit    Float
   /// CHECK: spending_allowances_spent_today_nonneg (spentToday >= 0)
-  spentToday    Float              @default(0)
+  spentToday       Float              @default(0)
   /// Exact base-unit accounting (#53). The Float columns above are display
   /// mirrors; limits and spend are never enforced from them.
-  dailyLimitRaw    Decimal          @default(0) @db.Decimal(39, 0)
-  perTraceLimitRaw Decimal          @default(0) @db.Decimal(39, 0)
-  spentTodayRaw    Decimal          @default(0) @db.Decimal(39, 0)
+  dailyLimitRaw    Decimal            @default(0) @db.Decimal(39, 0)
+  perTraceLimitRaw Decimal            @default(0) @db.Decimal(39, 0)
+  spentTodayRaw    Decimal            @default(0) @db.Decimal(39, 0)
   /// Amount accepted while already at the limit; never silently discarded.
-  overageRaw       Decimal          @default(0) @db.Decimal(39, 0)
+  overageRaw       Decimal            @default(0) @db.Decimal(39, 0)
   /// UTC day the raw counters belong to.
-  windowStartedAt  DateTime         @default(now())
-  currency      SettlementCurrency @default(USDC)
-  lastResetAt   DateTime           @default(now())
-  isActive      Boolean            @default(true)
+  windowStartedAt  DateTime           @default(now())
+  currency         SettlementCurrency @default(USDC)
+  lastResetAt      DateTime           @default(now())
+  isActive         Boolean            @default(true)
 
-  createdAt     DateTime           @default(now())
-  updatedAt     DateTime           @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -1218,13 +1313,14 @@ model SpendingAllowance {
 model PriceSchedule {
   id                String   @id @default(cuid())
   version           Int      @unique
-  dailyPassPriceRaw String   // USDC base‑unit integer stored as string
-  perTracePriceRaw  String   // USDC base‑unit integer stored as string
+  dailyPassPriceRaw String // USDC base‑unit integer stored as string
+  perTracePriceRaw  String // USDC base‑unit integer stored as string
   effectiveAt       DateTime // when this version becomes active
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
-  @@map("price_schedules")
+
   @@unique([effectiveAt])
+  @@map("price_schedules")
 }
 
 /// Exact bytes of IPFS documents the backend pinned or verified (#100).
@@ -1343,6 +1439,8 @@ model TraceAudit {
   onChainHash     String?
   computedHash    String?
   status          TraceAuditStatus
+  schemaFamily    String?
+  schemaVersion   Int?
   detail          Json?
   runId           String
   checkedAt       DateTime         @default(now())
@@ -1384,6 +1482,7 @@ enum TracePublicationStatus {
   SUBMITTED
   CONFIRMED
   FAILED
+  ABANDONED
 }
 
 /// Durable queue row: one per trace that should be published to
@@ -1403,14 +1502,18 @@ model TracePublication {
   /// Trace id returned by the publish_trace write, used to re-check chain state.
   submittedTraceId BigInt?
   confirmedAt      DateTime?
-  mode             String                 @default("publish")
-  decisionAbandoned Boolean                @default(false)
+  marketWaitSince  DateTime?               @db.Timestamptz(3)
+  failedAt         DateTime?               @db.Timestamptz(3)
+  requeueCount     Int                     @default(0)
+  resolvedBy       String?
+  resolution       String?
   createdAt        DateTime               @default(now())
   updatedAt        DateTime               @updatedAt
 
   trace ReasoningTrace @relation(fields: [traceId], references: [id], onDelete: Cascade)
 
   @@index([status, nextAttemptAt])
+  @@index([status, failedAt])
   @@map("trace_publications")
 }
 
@@ -1463,7 +1566,6 @@ model IdempotencyKey {
   @@map("idempotency_keys")
 }
 
-
 /// Empirical pairwise market correlations, recomputed on a schedule (#80).
 model CorrelationSnapshot {
   id           String   @id @default(uuid())
@@ -1479,16 +1581,16 @@ model CorrelationSnapshot {
 
 /// Portfolio risk Monte Carlo snapshot (#280, #500): VaR, ES, worst-case and cluster losses.
 model PortfolioRiskSnapshot {
-  id                      String   @id @default(uuid())
-  computedAt              DateTime @default(now()) @db.Timestamptz(3)
-  correlationSnapshotId   String?
-  inputsHash              String
-  paths                   Int
+  id                    String   @id @default(uuid())
+  computedAt            DateTime @default(now()) @db.Timestamptz(3)
+  correlationSnapshotId String?
+  inputsHash            String
+  paths                 Int
   /// VaR, ES, worst-case, cluster losses, exposures by category and week, HHI; all in raw base units.
-  metrics                 Json
+  metrics               Json
   /// truncated, psdFallback, staleForecasts, unvalued position count.
-  flags                   Json
-  durationMs              Int
+  flags                 Json
+  durationMs            Int
 
   @@index([computedAt])
   @@map("portfolio_risk_snapshots")
@@ -1516,7 +1618,7 @@ model MarketDriftReport {
 model ReconcileRun {
   id         String    @id @default(uuid())
   startedAt  DateTime  @default(now()) @db.Timestamptz(3)
-  finishedAt DateTime?           @db.Timestamptz(3)
+  finishedAt DateTime? @db.Timestamptz(3)
   scanned    Int       @default(0)
   repaired   Int       @default(0)
   reported   Int       @default(0)
@@ -1547,53 +1649,53 @@ enum ChainTxStatus {
 /// inner envelope and hash before submission, a recovery worker resolves
 /// non-terminal rows after a crash, and the fee-bump pass wraps stuck rows.
 model ChainTransaction {
-  id String @id @default(uuid())
+  id               String        @id @default(uuid())
   /// Completion-handler key: market.create | trade.buy | trade.sell | trace.publish | <contract>.<method>.
-  kind   String
+  kind             String
   /// Fee operation class: market_create | trade | trace_publish | maintenance (#308).
-  opClass String? @map("op_class")
+  opClass          String?       @map("op_class")
   /// Domain row the write belongs to (Market.id | Trade.id | PositionExit.id | ReasoningTrace.id).
-  refId  String?
-  contract String?
-  method   String?
-  args     Json?
-  simulated Json?
+  refId            String?
+  contract         String?
+  method           String?
+  args             Json?
+  simulated        Json?
   /// Transaction source account (agent or leased channel).
-  source   String?
-  sequence String?
+  source           String?
+  sequence         String?
   /// Inner transaction hash (hex). The outbox identity and dedup key.
-  hash   String? @unique
+  hash             String?       @unique
   /// Signed inner envelope (base64 XDR), wrapped unchanged by a fee bump.
-  envelopeXdr String?
-  status      ChainTxStatus @default(BUILT)
-  submitLedger Int?
+  envelopeXdr      String?
+  status           ChainTxStatus @default(BUILT)
+  submitLedger     Int?
   /// Timebounds (unix seconds); a bump cannot extend maxTime.
-  minTime      BigInt?
-  maxTime      BigInt?
+  minTime          BigInt?
+  maxTime          BigInt?
   /// Ledger the transaction landed in.
-  ledger       Int?
-  resultXdr    String?
+  ledger           Int?
+  resultXdr        String?
   /// Native return value (printable form) once the write landed.
-  returnValue  Json?
-  innerFee     String?
-  resourceFee  String?
+  returnValue      Json?
+  innerFee         String?
+  resourceFee      String?
   /// Outer (fee-bump) hashes, in submission order.
-  feeBumpHashes String[] @default([])
+  feeBumpHashes    String[]      @default([])
   /// Array of { hash, fee, xdr, at } for each bump built.
   feeBumpEnvelopes Json?
   /// The hash that actually executed on chain (outer when bumped).
-  landedHash   String?
-  bumpAttempts Int @default(0)
-  attempts     Int @default(0)
-  error        String?
+  landedHash       String?
+  bumpAttempts     Int           @default(0)
+  attempts         Int           @default(0)
+  error            String?
   /// When the completion handler ran for a terminal status.
-  handledAt      DateTime? @db.Timestamptz(3)
+  handledAt        DateTime?     @db.Timestamptz(3)
   /// Active Postgres row lease holder (#389), shared with admin console.
-  leaseHolder    String?   @map("lease_holder")
+  leaseHolder      String?       @map("lease_holder")
   /// Database-time expiry for the active row lease (#389).
-  leaseExpiresAt DateTime? @map("lease_expires_at") @db.Timestamptz(3)
-  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
-  updatedAt      DateTime  @updatedAt @db.Timestamptz(3)
+  leaseExpiresAt   DateTime?     @map("lease_expires_at") @db.Timestamptz(3)
+  createdAt        DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime      @updatedAt @db.Timestamptz(3)
 
   @@index([status])
   @@index([status, updatedAt])
@@ -1712,19 +1814,21 @@ model MarketCreationAttempt {
 /// boot; assignments are the source of truth after that. JWT claims never
 /// carry permissions.
 model AdminPermission {
-  key         String   @id
+  key         String                @id
   description String?
-  createdAt   DateTime @default(now())
+  createdAt   DateTime              @default(now())
   roles       AdminRolePermission[]
+
   @@map("admin_permissions")
 }
 
 model AdminRole {
-  name        String   @id
+  name        String                @id
   description String?
-  createdAt   DateTime @default(now())
+  createdAt   DateTime              @default(now())
   permissions AdminRolePermission[]
   assignments AdminRoleAssignment[]
+
   @@map("admin_roles")
 }
 
@@ -1741,12 +1845,12 @@ model AdminRolePermission {
 }
 
 model AdminRoleAssignment {
-  id            String   @id @default(uuid())
-  walletAddress String   @unique
+  id            String    @id @default(uuid())
+  walletAddress String    @unique
   roleName      String
   assignedBy    String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt
   role          AdminRole @relation(fields: [roleName], references: [name], onDelete: Restrict)
 
   @@index([roleName])
@@ -1756,13 +1860,13 @@ model AdminRoleAssignment {
 /// Append-only audit trail for admin actions (#49). The migration adds a
 /// trigger that rejects UPDATE and DELETE.
 model AdminAuditLog {
-  id         String   @id @default(uuid())
-  actor      String
-  action     String
-  target     String?
-  roleName   String?
-  metadata   Json?
-  createdAt  DateTime @default(now())
+  id        String   @id @default(uuid())
+  actor     String
+  action    String
+  target    String?
+  roleName  String?
+  metadata  Json?
+  createdAt DateTime @default(now())
 
   @@index([createdAt])
   @@index([actor, createdAt])
@@ -1774,35 +1878,37 @@ model AdminAuditLog {
 /// recipient and expiry so a pending transaction can be confirmed without the
 /// client resubmitting arbitrary details.
 model PaymentIntent {
-  id              String              @id @default(uuid())
-  userId          String
+  id                   String              @id @default(uuid())
+  userId               String
   /// Base account that must be the verified sender.
-  walletAddress   String
-  status          PaymentIntentStatus @default(OPEN)
-  type            SubscriptionType    @default(DAILY_PASS)
-  amountRaw       Decimal             @db.Decimal(39, 0)
+  walletAddress        String
+  status               PaymentIntentStatus @default(OPEN)
+  type                 SubscriptionType    @default(DAILY_PASS)
+  amountRaw            Decimal             @db.Decimal(39, 0)
   priceScheduleVersion Int?
-  currency        SettlementCurrency  @default(USDC)
-  recipient       String
-  token           String
-  memo            String              @unique
-  nonce           String              @unique
-  txHash          String?             @unique
-  subscriptionId  String?             @unique
-  paymentEventId  String?             @unique
-  overpaymentRaw  Decimal?            @db.Decimal(39, 0)
-  underpaymentRaw Decimal?            @db.Decimal(39, 0)
-  latePayment     Boolean             @default(false)
-  refundRequired  Boolean             @default(false)
-  attempts        Int                 @default(0)
-  nextAttemptAt   DateTime?
-  expiresAt       DateTime
-  submittedAt     DateTime?
-  confirmedAt     DateTime?
-  expiredAt       DateTime?
-  failureCode     String?
-  createdAt       DateTime            @default(now())
-  updatedAt       DateTime            @updatedAt
+  currency             SettlementCurrency  @default(USDC)
+  recipient            String
+  token                String
+  memo                 String              @unique
+  nonce                String              @unique
+  muxedId              String?             @unique
+  muxedRecipient       String?
+  txHash               String?             @unique
+  subscriptionId       String?             @unique
+  paymentEventId       String?             @unique
+  overpaymentRaw       Decimal?            @db.Decimal(39, 0)
+  underpaymentRaw      Decimal?            @db.Decimal(39, 0)
+  latePayment          Boolean             @default(false)
+  refundRequired       Boolean             @default(false)
+  attempts             Int                 @default(0)
+  nextAttemptAt        DateTime?
+  expiresAt            DateTime
+  submittedAt          DateTime?
+  confirmedAt          DateTime?
+  expiredAt            DateTime?
+  failureCode          String?
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
 
   @@index([userId, status])
   @@index([status, nextAttemptAt])
@@ -1832,7 +1938,8 @@ model SignerAttestation {
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
-  evidence        AttestationEvidence? @relation(fields: [evidenceId], references: [id], onDelete: SetNull)
+  evidence AttestationEvidence? @relation(fields: [evidenceId], references: [id], onDelete: SetNull)
+
   @@unique([onChainMarketId, signer, outcome])
   @@index([marketId])
   @@index([evidenceId])
@@ -1856,8 +1963,8 @@ model AttestationEvidence {
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
-  market          Market   @relation(fields: [marketId], references: [id], onDelete: Cascade)
-  attestations    SignerAttestation[]
+  market       Market              @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  attestations SignerAttestation[]
 
   @@unique([onChainMarketId, signer, outcome, bundleHash])
   @@index([marketId])
@@ -1930,10 +2037,8 @@ model ResolutionApprovalDecision {
 /// One alert sent (or attempted) for a subject, deduplicated by `dedupeKey`.
 model AlertDelivery {
   id        String    @id @default(uuid())
-  reviewId  String?
+  reviewId  String
   subjectId String?
-  incidentId String?
-  kind      String    @default("open")
   /// INFO | WARN | CRITICAL
   level     String
   sink      String
@@ -1953,7 +2058,7 @@ model AlertDelivery {
 /// Remote IPFS pin ledger (#328): one row per CID pinned at the provider.
 /// A pin is only unpinned by the GC job when it has no live owner reference.
 model IpfsPin {
-  cid            String    @id
+  cid            String       @id
   sha256         String
   size           Int
   /// pinata | local
@@ -1961,12 +2066,12 @@ model IpfsPin {
   /// PINNING | PINNED | UNPIN_PENDING | UNPINNED | FAILED
   status         String
   /// Set when a new pin of the CID arrives while an unpin is in flight.
-  repinRequested Boolean   @default(false)
+  repinRequested Boolean      @default(false)
   pinnedAt       DateTime?
   unpinnedAt     DateTime?
   lastError      String?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
   refs           IpfsPinRef[]
 
   @@index([status])

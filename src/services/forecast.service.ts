@@ -356,6 +356,7 @@ export function llmForecaster(
       const { system, user, citations } = buildForecastPrompt(input, promptDef);
       const outputs: Array<{ value: LlmForecastOutput; model: string; provenance: LlmProvenance }> = [];
       for (let i = 0; i < samples; i++) {
+        if (input.signal?.aborted) return null;
         if (!session.takeLlmCall()) {
           logger.info({ marketId: input.marketId, llmCalls: session.llmCalls }, 'Forecast LLM call cap reached for this cycle');
           break;
@@ -368,6 +369,7 @@ export function llmForecaster(
               ? { purpose: 'admin_forecast', priority: 'admin' }
               : { purpose: 'trader_forecast', priority: 'cron' },
             task: 'forecasting',
+            signal: input.signal,
             prompt: { id: promptDef.id, version: promptDef.version, hash: promptDef.contentHash },
           });
 
@@ -652,7 +654,7 @@ export async function forecastMarket(
   market: ForecastMarket,
   agg: AggregatedSignals,
   session: ForecastSession,
-  deps: { forecasters?: Forecaster[]; cache?: ForecastCache; fetchDoc?: DocFetcher; now?: Date; recalibration?: (category: string) => Promise<RecalibrationMap>; priceReader?: ReflectorReader } = {},
+  deps: { forecasters?: Forecaster[]; cache?: ForecastCache; fetchDoc?: DocFetcher; now?: Date; recalibration?: (category: string) => Promise<RecalibrationMap>; priceReader?: ReflectorReader; signal?: AbortSignal } = {},
 ): Promise<MarketForecast | null> {
   const c = deps.cache ?? cache;
   const relevant = relevantSignals(market, agg);
@@ -673,6 +675,7 @@ export async function forecastMarket(
   const now = deps.now ?? clockNow();
   const questionDoc = await loadQuestionDoc(market, deps.fetchDoc);
   const input = buildForecastInput(market, relevant, questionDoc, now);
+  input.signal = deps.signal;
   // Price-spec markets settle from the feed, so the price model is required and
   // the LLM is optional and down-weighted; the base-rate table has no class for them (#458).
   const priced = input.priceSpec !== undefined;
@@ -684,6 +687,7 @@ export async function forecastMarket(
     logger.warn({ forecaster: f.name, marketId: market.id, err: (err as Error)?.message }, 'Forecaster failed');
     return null;
   })));
+  if (deps.signal?.aborted) return null;
   let members = results.filter((m): m is ModelForecast => m !== null);
   if (priced) {
     if (!members.some((m) => m.model === PRICE_MODEL_NAME)) {

@@ -89,6 +89,7 @@
     },
     "confidenceInterval": {
       "type": "object",
+      "description": "lower must be <= upper",
       "additionalProperties": false,
       "required": [
         "lower",
@@ -157,6 +158,7 @@
     },
     "hedgeConditions": {
       "type": "array",
+      "maxItems": 20,
       "items": {
         "type": "string",
         "maxLength": 500
