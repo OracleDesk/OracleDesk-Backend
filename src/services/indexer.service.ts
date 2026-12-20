@@ -906,7 +906,7 @@ export async function backfillEvents(
           // #35: an indexed event proves its transaction landed. A matching
           // non-terminal outbox row resolves now instead of on the next poll.
           await import('./stellar/outbox')
-            .then((m) => m.recoverByTxHash(decoded.txHash))
+            .then((m) => m.recoverByTxHash(decoded.txHash, { ledger: decoded.ledger }))
             .catch((err) =>
               logger.warn({ err: err instanceof Error ? err.message : err, txHash: decoded.txHash }, 'Indexer: outbox recovery by txHash failed'),
             );

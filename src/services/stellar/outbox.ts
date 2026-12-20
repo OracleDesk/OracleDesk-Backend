@@ -663,7 +663,10 @@ export interface RecoverDeps {
   leaseDb?: LeaseDb;
   /** Override recovery lease TTL (ms) for tests. */
   leaseTtlMs?: number;
+  mode?: RecoverMode;
 }
+
+export type RecoverMode = 'full' | 'landed-only';
 
 export interface RecoveryStats {
   resolved: number;
@@ -891,7 +894,7 @@ export async function recoverRow(
   const nowSecs = deps.now ? deps.now() : Math.floor(Date.now() / 1000);
 
   // Crash between create and sign: nothing was signed, nothing can land.
-  if (row.status === 'BUILT') {
+  if (row.status === 'BUILT' && deps.mode !== 'landed-only') {
     const moved = await completeOutboxRow(
       row,
       { status: 'FAILED', error: 'abandoned before signing' },
@@ -975,6 +978,11 @@ export async function recoverRow(
     }
     return stats;
   }
+
+  // An indexed event is proof of landing even when a lagging RPC node has
+  // not exposed the transaction yet. Never make a terminal or submission
+  // decision from this one bounded indexer lookup.
+  if (deps.mode === 'landed-only') return stats;
 
   // NOT_FOUND everywhere. Past the timebounds nothing can land any more,
   // judged by ledger close time and RPC retention, never the host clock (#221).
@@ -1147,12 +1155,17 @@ export async function recoverInFlight(deps: RecoverDeps = {}): Promise<RecoveryS
  * Indexer hook (#35): an indexed event's txHash proves the transaction landed,
  * so a matching non-terminal row resolves without waiting for the poll.
  */
-export async function recoverByTxHash(txHash: string, deps: RecoverDeps = {}): Promise<void> {
+export async function recoverByTxHash(txHash: string, evidence?: { ledger: number } | RecoverDeps, deps: RecoverDeps = {}): Promise<'resolved' | 'busy' | 'skipped'> {
+  const actualDeps = evidence && 'ledger' in evidence ? deps : (evidence as RecoverDeps | undefined) ?? deps;
   return withCallerClass('agent', async () => {
-    const store = deps.store ?? prismaOutboxStore();
+    const store = actualDeps.store ?? prismaOutboxStore();
     const row = await store.findByAnyHash([txHash]);
-    if (!row || TERMINAL_STATUSES.includes(row.status as OutboxStatus)) return;
-    await recoverRow(row, { ...deps, store });
+    if (!row || TERMINAL_STATUSES.includes(row.status as OutboxStatus)) return 'skipped';
+    const leased = await withRowLease(row.id, async () => {
+      const fresh = await freshRow(store, row, (current) => !TERMINAL_STATUSES.includes(current.status as OutboxStatus));
+      if (fresh) await recoverRow(fresh, { ...actualDeps, store, mode: 'landed-only' });
+    }, { store: actualDeps.store, ttlMs: actualDeps.leaseTtlMs });
+    return leased === 'BUSY' ? 'busy' : 'resolved';
   });
 }
 

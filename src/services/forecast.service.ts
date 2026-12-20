@@ -29,6 +29,7 @@ import { now as clockNow } from '../lib/clock';
 import { callLLMStructured } from '../lib/llm';
 import { LlmBudgetExceeded } from '../lib/llm-budget';
 import { currentContext } from '../lib/context';
+import { writeAgentLog } from '../lib/agent-log';
 import { defineStructured } from '../lib/llm-schema';
 import { forecastV1, getPrompt, type ForecastVars, type PromptDef } from '../lib/prompts';
 import { canonicalJson, sha256Hex, verifyTraceHash } from '../utils/hash.util';
@@ -353,7 +354,10 @@ export function llmForecaster(
   return {
     name: 'llm',
     async forecast(input) {
-      const { system, user, citations } = buildForecastPrompt(input, promptDef);
+      const { system, user, citations, sent, quarantinedIds } = buildForecastPrompt(input, promptDef);
+      const signalHashes = input.signals.map((signal) => sha256Hex(canonicalJson(signal)));
+      const allProvenance: LlmProvenance[] = [];
+      const accepted: Array<{ value: LlmForecastOutput; model: string; provenance: LlmProvenance; rejectedAdjustments: RejectedAdjustment[] }> = [];
       const outputs: Array<{ value: LlmForecastOutput; model: string; provenance: LlmProvenance }> = [];
       for (let i = 0; i < samples; i++) {
         if (input.signal?.aborted) return null;

@@ -9,6 +9,7 @@ import { assertEmbeddingConfig } from './services/embeddings.service';
 import { logger } from './lib/logger';
 import { prisma } from './lib/prisma';
 import { startDisputeCron } from './cron/dispute.cron';
+import { stopAllScheduledJobs } from './cron/registry';
 import { startIngestionCron } from './cron/ingestion.cron';
 import { startMonitorCron } from './cron/monitor.cron';
 import { startReportCron } from './cron/report.cron';
@@ -46,6 +47,7 @@ import { SocketThrottle, attachSlowConsumerGuard } from './lib/socket-throttle';
 import { createSocketStreamAdapter, startSocketStreamMonitor, type SocketStreamMonitor } from './lib/socket-stream';
 import { planForRole, startProbeServer } from './lib/process-role';
 
+let stopSpecMonitor: (() => void) | undefined;
 let stopEventListener: (() => void) | null = null;
 let stopFanout: (() => Promise<void>) | null = null;
 let stopSecretRefresh: (() => void) | null = null;
