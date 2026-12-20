@@ -11,7 +11,7 @@ import {
   postVerify,
 } from '../controllers/auth.controller';
 import { optionalAuth, requireAuth } from '../middlewares/auth.middleware';
-import { authLimiter } from '../middlewares/rate-limit.middleware';
+import { authLimiter, authWalletLimiter } from '../middlewares/rate-limit.middleware';
 import { validate } from '../middlewares/validate.middleware';
 import { challengeSchema, contractVerifySchema, verifySchema } from '../validators/auth.validator';
 
@@ -22,9 +22,9 @@ const router = Router();
 // challenge already makes a duplicate fail with CHALLENGE_NOT_FOUND). The
 // same applies to /upgrade and /logout (#390): a replayed /upgrade must
 // never hand out someone else's cookie from a cached Set-Cookie.
-router.post('/challenge', authLimiter, validate({ body: challengeSchema }), postChallenge);
+router.post('/challenge', authLimiter, authWalletLimiter, validate({ body: challengeSchema }), postChallenge);
 router.get('/challenge/pow', authLimiter, getPowChallenge);
-router.post('/verify', authLimiter, validate({ body: verifySchema }), postVerify);
+router.post('/verify', authLimiter, authWalletLimiter, validate({ body: verifySchema }), postVerify);
 // Refresh keeps the original wallet-proof time; it never performs step-up (#49).
 router.post('/refresh', authLimiter, requireAuth, postRefresh);
 
@@ -35,7 +35,7 @@ router.post('/logout', authLimiter, optionalAuth, postLogout);
 
 // SEP-45 (#47). Off unless SEP45_ENABLED=true and WEB_AUTH_CONTRACT_ID is set;
 // the service returns 503 SEP45_UNAVAILABLE otherwise.
-router.get('/contract/challenge', authLimiter, getContractChallenge);
+router.get('/contract/challenge', authLimiter, authWalletLimiter, getContractChallenge);
 router.post('/contract/verify', authLimiter, validate({ body: contractVerifySchema }), postContractVerify);
 
 export default router;

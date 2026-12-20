@@ -237,6 +237,9 @@ export const envObjectSchema = z
     AUTH_IP_HASH_SALT: optionalString,
     // Express `trust proxy`; a comma list of hops or addresses, or "true".
     TRUST_PROXY: optionalString,
+    // Requests per 5 minutes for one target wallet on the auth routes (#481).
+    RATE_LIMIT_AUTH_WALLET_PER_5MIN: z.string().default('10').transform(Number)
+      .pipe(z.number().int().min(1).max(100000)),
     // ── Cookie session transport (#390) ───────────────────────────────────
     // SESSION_COOKIE_SECURE has no schema default: loadConfig() resolves it
     // from NODE_ENV before parsing (secure in production, permissive for
