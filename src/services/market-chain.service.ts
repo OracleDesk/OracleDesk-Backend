@@ -35,6 +35,8 @@ import { pinJson, prepareDocument } from './ipfs.service';
 import { revealPriceSpec } from './price-resolution.service';
 import type { QuestionResolutionBlock } from './resolvability.service';
 import { AppError } from '../middlewares/error.middleware';
+import { CONTRACTS } from '../config/contracts';
+import { CreatedIdUnresolvedError, resolveCreatedId } from './stellar/created-ids';
 import {
   claimCreation,
   discoverLandedMarket,
@@ -69,7 +71,17 @@ export async function handleMarketCreateOutcome(
     return;
   }
 
-  const onChainMarketId = BigInt(String(outcome.value ?? '0'));
+  const onChainMarketId = await resolveCreatedId('market', {
+    confirmedTx: outcome.confirmedTx,
+    txHashes: [outcome.txHash, row.landedHash, row.hash].filter((hash): hash is string => Boolean(hash)),
+    db: ctx.tx,
+    match: { creator: CONTRACTS.treasury },
+  });
+  if (onChainMarketId === null) throw new CreatedIdUnresolvedError('market.create', { outboxId: row.id });
+  if (outcome.value != null && BigInt(String(outcome.value)) !== onChainMarketId) {
+    logger.error({ outboxId: row.id, returnValue: String(outcome.value), eventId: onChainMarketId.toString() }, 'market.create return value disagrees with MarketCreated event');
+    throw new CreatedIdUnresolvedError('market.create.mismatch', { outboxId: row.id });
+  }
   const existing = await ctx.tx.market.findUnique({ where: { id: marketId }, select: { onChainMarketId: true } });
   if (!existing) return;
   if (existing.onChainMarketId != null) {
@@ -301,69 +313,21 @@ export async function prepareMarketCommitment(
   return { spec, resolutionHashBytes, resolutionHashHex, doc, docName, questionHash: prepared.hash, questionCid: prepared.cid };
 }
 
-export async function submitMarketCreation(
-  market: Market,
-  prep?: MarketCommitment,
-  plan?: SeedPlan,
-): Promise<WriteResult<bigint>> {
-  const commitment = prep ?? (await prepareMarketCommitment(market));
-  const { spec, resolutionHashBytes, resolutionHashHex, doc, docName } = commitment;
-  const pinned = { hash: commitment.questionHash, cid: commitment.questionCid };
-
-  let finalQuestionHash = pinned.hash;
-  let finalMetaUri = `ipfs://${pinned.cid}`;
-  let finalCid = pinned.cid;
-  let finalSeedRaw = seedRaw;
-
-  const updated = await prisma.market.updateMany({
-    where: { id: market.id, questionHash: null },
-    data: {
-      resolutionSpec: spec as object,
-      resolutionHash: resolutionHashHex,
-      questionHash: pinned.hash,
-      metaUri: `ipfs://${pinned.cid}`,
-      seedAmountRaw: seedRaw.toString(),
-    },
-  });
-
-  if (updated.count === 0) {
-    // Another worker persisted first: re-read the row
-    const fresh = await prisma.market.findUnique({ where: { id: market.id } });
-    if (!fresh) {
-      throw new AppError(404, 'MARKET_NOT_FOUND', 'Market not found');
-    }
-    if (fresh.questionHash && fresh.questionHash.toLowerCase() !== pinned.hash.toLowerCase()) {
-      throw new AppError(409, 'QUESTION_HASH_MISMATCH', 'Re-pinned question document produced a hash different from stored questionHash');
-    }
-    finalQuestionHash = fresh.questionHash ?? pinned.hash;
-    finalMetaUri = fresh.metaUri ?? `ipfs://${pinned.cid}`;
-    finalCid = finalMetaUri.startsWith('ipfs://') ? finalMetaUri.slice(7) : pinned.cid;
-    if (fresh.seedAmountRaw != null) {
-      finalSeedRaw = BigInt(fresh.seedAmountRaw);
-    }
-  }
-
-  return {
-    spec,
-    resolutionHashBytes,
-    resolutionHashHex,
-    questionHash: finalQuestionHash,
-    questionCid: finalCid,
-    metaUri: finalMetaUri,
-    seedRaw: finalSeedRaw,
-    initialYesBps,
-    reusedPin: false,
-  };
-}
-
 /**
  * Phase 2 of market creation (#217): claims the market, runs discovery first,
  * submits to chain via agentCreateMarket with outbox ref, handles errors and recovery.
  */
 export async function submitMarketCreation(
   market: Market,
-  prep: PreparedMarketCommitment,
+  prep: MarketCommitment,
+  plan?: SeedPlan,
 ): Promise<WriteResult<bigint>> {
+  const spec = prep.spec;
+  const doc = prep.doc;
+  const docName = prep.docName;
+  const requested = usdcFromNumber(market.minimumLiquidity);
+  const seed = plan ? plan.seedRaw : requested < MIN_SEED_RAW ? MIN_SEED_RAW : requested;
+  const openBps = plan ? plan.initialYesBps : initialYesBps(market.initialYesProb);
   // ── Dry-run path: claim and discover, but never move attempt past CLAIMED (#41) ──
   if (config.CHAIN_EXECUTION_MODE === 'dry-run') {
     const { acquired } = await claimCreation(market.id);
@@ -377,11 +341,11 @@ export async function submitMarketCreation(
       const result = await agentCreateMarket({
         question_hash: Buffer.from(prep.questionHash, 'hex'),
         resolution_hash: prep.resolutionHashBytes,
-        meta_uri: prep.metaUri,
+        meta_uri: `ipfs://${prep.questionCid}`,
         category: toContractCategoryValue(market.category),
         close_time: BigInt(Math.floor(market.expiryTimestamp.getTime() / 1000)),
-        seed_amount: prep.seedRaw,
-        initial_yes_bps: prep.initialYesBps,
+        seed_amount: seed,
+        initial_yes_bps: openBps,
       });
 
       logger.info(
@@ -422,14 +386,11 @@ export async function submitMarketCreation(
     };
   }
 
-  const requested = usdcFromNumber(market.minimumLiquidity);
-  const seed = plan ? plan.seedRaw : requested < MIN_SEED_RAW ? MIN_SEED_RAW : requested;
-  const openBps = plan ? plan.initialYesBps : initialYesBps(market.initialYesProb);
-
   // Pin once per live creation attempt, only after the claim and discovery
   // established that this process is going to submit (#328). A pin already in
   // the ledger (a retry of the same bytes) is not sent to the provider again.
   const remote = await pinJson(doc, docName, { owner: { kind: 'MARKET_QUESTION', id: market.id } });
+  const pinned = { hash: remote.hash, cid: remote.cid };
   const questionHash = remote.hash;
   const metaUri = `ipfs://${remote.cid}`;
 
@@ -437,7 +398,7 @@ export async function submitMarketCreation(
     where: { id: market.id },
     data: {
       resolutionSpec: spec as object,
-      resolutionHash: resolutionHashHex,
+      resolutionHash: prep.resolutionHashHex,
       questionHash,
       metaUri,
       seedAmountRaw: seed.toString(),
@@ -468,12 +429,12 @@ export async function submitMarketCreation(
     result = await agentCreateMarket(
       {
         question_hash: Buffer.from(pinned.hash, 'hex'),
-        resolution_hash: resolutionHashBytes,
+        resolution_hash: prep.resolutionHashBytes,
         meta_uri: metaUri,
         category: toContractCategoryValue(market.category),
         close_time: BigInt(Math.floor(market.expiryTimestamp.getTime() / 1000)),
-        seed_amount: prep.seedRaw,
-        initial_yes_bps: prep.initialYesBps,
+        seed_amount: seed,
+        initial_yes_bps: openBps,
       },
       undefined,
       { kind: 'market.create', refId: market.id },
@@ -528,7 +489,7 @@ export async function submitMarketCreation(
     if (err instanceof ChainError && err.contractError && CAP_RACE_ERRORS.has(err.contractError)) {
       await writeAgentLog({
         agentType: 'MARKET_MAKER', level: 'WARN', action: 'SEED_CAP_RACE', marketId: market.id,
-        data: { contractError: err.contractError, seedRaw: prep.seedRaw.toString() },
+        data: { contractError: err.contractError, seedRaw: seed.toString() },
       }).catch(() => undefined);
     }
     throw err;
@@ -550,7 +511,6 @@ export async function submitMarketCreation(
     // simply stays Unconfigured until then.
     if (prep.spec.kind === 'price') {
       try {
-        await revealPriceSpec(result.value, prep.spec);
         await revealPriceSpec(result.value, spec, { marketId: market.id });
         logger.info({ marketId: market.id, onChainMarketId: result.value.toString() }, 'Price spec revealed');
       } catch (err) {

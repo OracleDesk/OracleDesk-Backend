@@ -23,7 +23,7 @@ import { CONTRACTS } from '../config/contracts';
 import { logger } from '../lib/logger';
 import { agentClients, agentKeypair, agentSigner, signerFor, readClients } from './stellar/clients';
 import { ChainError, ChainPendingError, TransactionError, contractErrorName, ArchivedEntryError } from './stellar/errors';
-import { releaseSpend, settleLanded } from './stellar/fee-spend';
+import { releaseSpend, reserveWriteSpend, settleLanded } from './stellar/fee-spend';
 import {
   completeOutboxRow,
   parseReturnValue,
@@ -1466,7 +1466,7 @@ export interface CreateMarketArgs {
 
 const agentCreateMarketImpl = (args: CreateMarketArgs, signal?: AbortSignal, ref?: WriteRef) =>
   write<bigint>('MARKET_MAKER', 'market_create', 'treasury', 'agent_create_market', { ...args }, async (opts, signer) =>
-    agentClients.treasury(signer).agent_create_market(args, opts as any), signal, ref,
+    agentClients.treasury(signer).agent_create_market({ ...args, agent: String(signer?.publicKey ?? signerFor('MARKET_MAKER').publicKey) }, opts as any), signal, ref,
   );
 
 export type AgentBuyArgs = { market_id: bigint; outcome: Outcome; collateral_in: bigint; min_shares_out: bigint };
@@ -1486,7 +1486,7 @@ const agentBuyImpl = (
 ) => {
   const resolver = typeof args === 'function' ? args : async () => args;
   return write<bigint>('TRADER', 'trade', 'treasury', 'agent_buy', { ...(typeof args === 'function' ? {} : args), ...meta }, async (opts, signer) =>
-    agentClients.treasury(signer).agent_buy(await resolver(), opts as any), signal, ref);
+    agentClients.treasury(signer).agent_buy({ ...(await resolver()), agent: String(signer?.publicKey ?? signerFor('TRADER').publicKey) }, opts as any), signal, ref);
 };
 
 const agentSellImpl = (
@@ -1495,12 +1495,12 @@ const agentSellImpl = (
   ref?: WriteRef,
 ) =>
   write<bigint>('TRADER', 'trade', 'treasury', 'agent_sell', args, async (opts, signer) =>
-    agentClients.treasury(signer).agent_sell(args, opts as any), signal, ref,
+    agentClients.treasury(signer).agent_sell({ ...args, agent: String(signer?.publicKey ?? signerFor('TRADER').publicKey) }, opts as any), signal, ref,
   );
 
 const closeTradeImpl = (marketId: bigint, signal?: AbortSignal, ref?: WriteRef) =>
   write<bigint>('TRADER', 'trade', 'treasury', 'close_trade', { market_id: marketId }, async (opts, signer) =>
-    agentClients.treasury(signer).close_trade({ market_id: marketId }, opts as any), signal, ref,
+    agentClients.treasury(signer).close_trade({ market_id: marketId, agent: String(signer?.publicKey ?? signerFor('TRADER').publicKey) }, opts as any), signal, ref,
   );
 
 const publishTraceImpl = (args: {
@@ -1523,7 +1523,7 @@ export const registerPriceSpec = (
   marketId: bigint,
   spec: PriceConfig,
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.price_spec' },
+  ref: WriteRef = { kind: 'resolver.price_spec', refId: marketId.toString() },
 ) =>
   write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'register_price_spec', { market_id: marketId, spec }, async (opts) =>
     agentClients.resolver().register_price_spec({ market_id: marketId, spec }, opts as any), signal, ref,
@@ -1532,7 +1532,7 @@ export const registerPriceSpec = (
 export const resolvePrice = (
   marketId: bigint,
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.resolve_price' },
+  ref: WriteRef = { kind: 'resolver.resolve_price', refId: marketId.toString() },
 ) =>
   write<Outcome>('MARKET_MAKER', 'maintenance', 'resolver', 'resolve_price', { market_id: marketId }, async (opts) =>
     agentClients.resolver().resolve_price({ market_id: marketId }, opts as any), signal, ref,
@@ -1542,7 +1542,7 @@ const registerSignerSpecImpl = (
   marketId: bigint,
   spec: SignerConfig,
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.signer_spec' },
+  ref: WriteRef = { kind: 'resolver.signer_spec', refId: marketId.toString() },
 ) =>
   write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'register_signer_spec', { market_id: marketId, spec }, async (opts) =>
     agentClients.resolver().register_signer_spec({ market_id: marketId, spec }, opts as any), signal, ref,
@@ -1553,7 +1553,7 @@ const attestImpl = (
   signerPublicKey: string,
   outcome: 'YES' | 'NO',
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.attest' },
+  ref: WriteRef = { kind: 'resolver.attest', refId: marketId.toString() },
 ) =>
   write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'attest', { market_id: marketId, signer: signerPublicKey, outcome }, async (opts, signer) =>
     agentClients.resolver(signer).attest({
@@ -1566,7 +1566,7 @@ const attestImpl = (
 const finalizeSignersImpl = (
   marketId: bigint,
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.finalize_signers' },
+  ref: WriteRef = { kind: 'resolver.finalize_signers', refId: marketId.toString() },
 ) =>
   write<Outcome>('MARKET_MAKER', 'maintenance', 'resolver', 'finalize_signers', { market_id: marketId }, async (opts, signer) =>
     agentClients.resolver(signer).finalize_signers({ market_id: marketId }, opts as any), signal, ref,
