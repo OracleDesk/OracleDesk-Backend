@@ -15,8 +15,9 @@ import { prisma } from '../../lib/prisma';
 import { socketStreamClusterStats } from '../../lib/socket-stream';
 import type { AlertLevel } from '../alerts.service';
 import { controlsOverview, type PauseSource } from '../agent-controls.service';
+import { failureClass } from '../trace-publication-dlq.service';
 
-export type SubjectType = 'agent_pause' | 'outbox_stuck' | 'outbox_unhandled' | 'cron_failing' | 'reconcile_drift' | 'socket_stream';
+export type SubjectType = 'agent_pause' | 'outbox_stuck' | 'outbox_unhandled' | 'cron_failing' | 'reconcile_drift' | 'socket_stream' | 'trace_publication_failed';
 
 export interface Observation {
   subjectKey: string;
@@ -198,6 +199,23 @@ export const socketStreamLag: Evaluator = {
   },
 };
 
+export const tracePublicationFailed: Evaluator = {
+  subjectType: 'trace_publication_failed',
+  async evaluate(now) {
+    const rows = await prisma.tracePublication.findMany({ where: { status: 'FAILED' }, select: { id: true, lastError: true, failedAt: true } });
+    const groups = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const key = failureClass(row.lastError);
+      groups.set(key, [...(groups.get(key) ?? []), row]);
+    }
+    return (['agent', 'payload', 'market', 'unconfirmed', 'exhausted'] as const).map((key) => {
+      const group = groups.get(key) ?? [];
+      return { subjectKey: key, bad: group.length > 0, severity: key === 'agent' ? 'CRITICAL' as const : 'WARN' as const,
+        summary: `${group.length} failed trace publication(s): ${key}`, detail: { count: group.length, evaluatedAt: now.toISOString() } };
+    });
+  },
+};
+
 export const DEFAULT_EVALUATORS: readonly Evaluator[] = [
   agentPauses,
   outboxStuck,
@@ -205,4 +223,5 @@ export const DEFAULT_EVALUATORS: readonly Evaluator[] = [
   cronFailing,
   reconcileDrift,
   socketStreamLag,
+  tracePublicationFailed,
 ];

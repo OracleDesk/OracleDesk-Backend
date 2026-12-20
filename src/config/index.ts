@@ -89,7 +89,7 @@ const reflectorFeeds = z
 
 // outbox, signers and channels are the chain-write probes (#220); they are only
 // ever critical on an instance that writes (see isChainWriter in health.service).
-export const PROBE_NAMES = ['database', 'redis', 'rpc', 'indexer', 'outbox', 'signers', 'channels'] as const;
+export const PROBE_NAMES = ['database', 'redis', 'rpc', 'indexer', 'outbox', 'signers', 'channels', 'trace_publications'] as const;
 
 const probeName = z
   .string()
@@ -282,6 +282,12 @@ export const envObjectSchema = z
 
     // ── Stellar ───────────────────────────────────────────────────────────
     STELLAR_RPC_URL: z.string().url().default('https://soroban-testnet.stellar.org'),
+    PAYMENT_HISTORY_SOURCE: z.enum(['none', 'rpc-archive']).default('none'),
+    PAYMENT_HISTORY_RPC_URL: z.string().url().optional(),
+    PAYMENT_HISTORY_MAX_PER_USER_PER_HOUR: z.string().default('20').transform(Number).pipe(z.number().int().min(1)),
+    PAYMENT_HISTORY_EDGE_SECONDS: z.string().default('600').transform(Number).pipe(z.number().int().min(0)),
+    TIMEOUT_HISTORY_READ_MS: z.string().default('10000').transform(Number).pipe(z.number().int().min(100)),
+    BULKHEAD_HISTORY_READ: z.string().default('8').transform(Number).pipe(z.number().int().min(1)),
     /** HTTP transport timeout (ms) applied to every rpc.Server httpClient (#409). */
     STELLAR_RPC_TRANSPORT_TIMEOUT_MS: z.string().default('60000').transform(Number).pipe(z.number().int().min(100)),
     STELLAR_NETWORK_PASSPHRASE: z.string().default(Networks.TESTNET),
@@ -617,6 +623,10 @@ export const envObjectSchema = z
     HEALTH_CACHE_TTL_MS: z.string().default('2000').transform(Number),
     INDEXER_MAX_LAG_LEDGERS: z.string().default('120').transform(Number),
     INDEXER_MAX_STALENESS_MS: z.string().default('60000').transform(Number),
+    TRACE_MARKET_WAIT_MAX_MS: z.string().default('259200000').transform(Number).pipe(z.number().int().min(3600000)),
+    TRACE_MARKET_WAIT_MAX_INTERVAL_MS: z.string().default('3600000').transform(Number).pipe(z.number().int().min(300000)),
+    TRACE_PUBLISH_FAILED_WARN: z.string().default('10').transform(Number).pipe(z.number().int().min(1)),
+    TRACE_PUBLISH_MAX_REQUEUES: z.string().default('3').transform(Number).pipe(z.number().int().min(1)),
     LIVENESS_MAX_LOOP_DELAY_MS: z.string().default('2000').transform(Number),
     // Chain-write readiness (#220). auto = live mode && this process runs the
     // outbox worker (PROCESS_ROLE all|worker); true/false force it. On a
@@ -1062,6 +1072,9 @@ export const envObjectSchema = z
 
 export const envSchema = envObjectSchema
   .superRefine((env, ctx) => {
+    if (env.PAYMENT_HISTORY_SOURCE === 'rpc-archive' && !env.PAYMENT_HISTORY_RPC_URL) {
+      ctx.addIssue({ code: 'custom', path: ['PAYMENT_HISTORY_RPC_URL'], message: 'required when PAYMENT_HISTORY_SOURCE=rpc-archive' });
+    }
     // #390: SameSite=None cookies are dropped by browsers unless Secure is
     // also set, so reject the combination at boot rather than shipping dead cookies.
     if (env.SESSION_COOKIE_SAMESITE === 'none' && !env.SESSION_COOKIE_SECURE) {

@@ -27,6 +27,7 @@ import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import type { MarketGenerationRun, GenerationRunState } from '@prisma/client';
 import { prisma } from '../lib/prisma';
+import { reviveTracePublicationsForMarket } from './market-landing.service';
 import { logger } from '../lib/logger';
 import { config } from '../config';
 import { AppError } from '../middlewares/error.middleware';
@@ -391,7 +392,10 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         txHash: ctx.outputs.chainTxHash ?? null,
       });
       if (found !== null) {
-        await prisma.market.update({ where: { id: market.id }, data: { onChainMarketId: found, status: 'ACTIVE' } });
+        await prisma.$transaction(async (tx) => {
+          await tx.market.update({ where: { id: market.id }, data: { onChainMarketId: found, status: 'ACTIVE' } });
+          await reviveTracePublicationsForMarket(market.id, tx);
+        });
         return { outputs: { onChainMarketId: found.toString() }, next: 'CHAIN_CONFIRMED' };
       }
     }

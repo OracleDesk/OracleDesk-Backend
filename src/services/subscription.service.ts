@@ -754,7 +754,7 @@ export async function recordPayment(params: {
   // Phase A (unlocked, #305): fetch immutable chain facts and evaluate against
   // caller expectations before opening any database transaction or taking
   // advisory locks, so RPC slowness can never pin Postgres pool connections.
-  const facts = await getTxFacts(txHash);
+  const facts = await getTxFacts(txHash, { userId });
   const transfer = evaluateTransfer(facts, {
     txHash,
     token:     CONTRACTS.usdc,

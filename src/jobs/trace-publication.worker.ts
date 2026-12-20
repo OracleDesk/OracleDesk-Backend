@@ -34,11 +34,12 @@ import { defaultRegistryReader, type RegistryReader } from '../services/trace-au
 import { config as appConfig } from '../config';
 import { loadKeks, sealTrace, type TracePublicPart } from '../services/trace-crypto.service';
 import { canonicalBytesStrict } from '../utils/hash.util';
+import { classifyMarketLanding } from '../services/market-landing.service';
 
 const S = TracePublicationStatus;
 
 /** Contract errors that retrying can't fix. */
-const PERMANENT_CONTRACT_ERRORS = new Set(['AgentNotRegistered', 'EmptyAction', 'EmptyCid']);
+const PERMANENT_CONTRACT_ERRORS = new Set(['AgentNotRegistered', 'ChainedAgentMustChain', 'EmptyAction', 'EmptyCid']);
 const BASE_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 60 * 60_000;
 const MARKET_WAIT_MS = 5 * 60_000;
@@ -77,6 +78,7 @@ export interface PublicationRow {
   status: TracePublicationStatus;
   attempts: number;
   submittedTraceId: bigint | null;
+  marketWaitSince?: Date | null;
 }
 
 export interface WorkerDeps {
@@ -186,7 +188,12 @@ export async function processPublication(row: PublicationRow, ctxOrDeps: Ctx | W
 type Advance = { row: Partial<PublicationRow>; park: boolean } | null;
 
 async function update(ctx: Ctx, id: string, data: Record<string, unknown>) {
+  if (data.status && data.status !== S.AWAITING_MARKET) data.marketWaitSince = null;
   await ctx.prisma.tracePublication.update({ where: { id }, data });
+}
+
+async function markFailed(ctx: Ctx, id: string, lastError: string, extra: Record<string, unknown> = {}) {
+  await update(ctx, id, { status: S.FAILED, lastError, failedAt: ctx.now, ...extra });
 }
 
 async function loadTrace(ctx: Ctx, traceId: string) {
@@ -241,7 +248,7 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
           await update(ctx, row.id, { status: S.AWAITING_MARKET });
           return { row: { status: S.AWAITING_MARKET }, park: false };
         }
-        await update(ctx, row.id, { status: S.FAILED, lastError: 'NO_PAYLOAD' });
+        await markFailed(ctx, row.id, 'NO_PAYLOAD');
         return { row: { status: S.FAILED }, park: true };
       }
       const alreadyPinned = await ctx.prisma.reasoningTrace.findUnique({
@@ -255,7 +262,11 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
         const payload = row.payload as { entry?: { traceId?: string | null; onChainTraceId?: string | null } };
         const entryTraceId = payload.entry?.traceId;
         if (entryTraceId && !payload.entry?.onChainTraceId) {
-          const entry = await ctx.prisma.reasoningTrace.findUnique({ where: { id: entryTraceId }, select: { onChainTraceId: true } });
+          const entry = await ctx.prisma.reasoningTrace.findUnique({ where: { id: entryTraceId }, select: { onChainTraceId: true, publication: { select: { status: true, lastError: true } } } });
+          if (entry?.publication?.status === S.FAILED && entry.publication.lastError === 'MARKET_NEVER_LANDED') {
+            await markFailed(ctx, row.id, 'ENTRY_TRACE_UNPUBLISHABLE');
+            return { row: { status: S.FAILED }, park: true };
+          }
           if (entry?.onChainTraceId == null) {
             await update(ctx, row.id, { lastError: 'AWAITING_ENTRY_TRACE', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
             return { row: {}, park: true };
@@ -322,16 +333,23 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
     case S.AWAITING_MARKET: {
       const trace = await loadTrace(ctx, row.traceId);
       if (!trace) {
-        await update(ctx, row.id, { status: S.FAILED, lastError: 'TRACE_NOT_FOUND' });
+        await markFailed(ctx, row.id, 'TRACE_NOT_FOUND');
         return { row: { status: S.FAILED }, park: true };
       }
       if (trace.market?.status === 'CANCELLED') {
-        await update(ctx, row.id, { status: S.FAILED, lastError: 'MARKET_CANCELLED' });
+        await markFailed(ctx, row.id, 'MARKET_CANCELLED');
         return { row: { status: S.FAILED }, park: true };
       }
       if (trace.market?.onChainMarketId == null) {
-        // Waiting isn't a failed attempt.
-        await update(ctx, row.id, { nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
+        const landing = await classifyMarketLanding(trace.marketId, ctx.now, ctx.prisma);
+        const since = row.marketWaitSince ?? landing.since;
+        const waited = ctx.now.getTime() - since.getTime();
+        if (!ctx.dryRun && landing.state === 'NEVER_SUBMITTED' && waited >= config.TRACE_MARKET_WAIT_MAX_MS) {
+          await markFailed(ctx, row.id, 'MARKET_NEVER_LANDED', { marketWaitSince: since });
+          return { row: { status: S.FAILED }, park: true };
+        }
+        const interval = ctx.dryRun ? DRY_RUN_RECHECK_MS : Math.min(config.TRACE_MARKET_WAIT_MAX_INTERVAL_MS, MARKET_WAIT_MS * (2 ** Math.min(8, Math.floor(waited / MARKET_WAIT_MS))));
+        await update(ctx, row.id, { marketWaitSince: since, lastError: `AWAITING_MARKET:${landing.state}`, nextAttemptAt: after(ctx.now, interval) });
         return { row: {}, park: true };
       }
       await update(ctx, row.id, { status: S.READY });
@@ -389,7 +407,7 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
       }
       const attempts = row.attempts + 1;
       if (attempts >= ctx.maxAttempts) {
-        await update(ctx, row.id, { status: S.FAILED, attempts, lastError: 'NOT_CONFIRMED' });
+        await markFailed(ctx, row.id, 'NOT_CONFIRMED', { attempts });
         return { row: { status: S.FAILED, attempts }, park: true };
       }
       await update(ctx, row.id, { status: S.READY, attempts, nextAttemptAt: after(ctx.now, backoffMs(attempts)) });
@@ -436,13 +454,13 @@ async function handleError(row: PublicationRow, err: unknown, ctx: Ctx): Promise
   const contractError = err instanceof ChainError ? err.contractError : null;
   const message = contractError ?? (err instanceof Error ? err.message : String(err));
   if (contractError && PERMANENT_CONTRACT_ERRORS.has(contractError)) {
-    await update(ctx, row.id, { status: S.FAILED, lastError: contractError });
+    await markFailed(ctx, row.id, contractError);
     logger.error({ traceId: row.traceId, contractError }, 'Trace publication failed permanently');
     return S.FAILED;
   }
   const attempts = row.attempts + 1;
   if (attempts >= ctx.maxAttempts) {
-    await update(ctx, row.id, { status: S.FAILED, attempts, lastError: message });
+    await markFailed(ctx, row.id, message, { attempts });
     logger.error({ traceId: row.traceId, attempts, err }, 'Trace publication gave up after max attempts');
     return S.FAILED;
   }

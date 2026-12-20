@@ -1228,10 +1228,13 @@ model PaymentClaim {
   amountRaw            String
   paymentEventId       String?
   x402SettlementTxHash String?
+  claimVersion         Int                 @default(1)
+  legacyResolved       Boolean             @default(false)
   createdAt            DateTime            @default(now()) @db.Timestamptz(3)
 
   @@unique([txHash, opIndex, eventIndex])
   @@index([txHash])
+  @@index([txHash, opIndex, claimVersion])
   @@index([userId])
   @@map("payment_claims")
 }
@@ -1471,6 +1474,7 @@ enum TracePublicationStatus {
   SUBMITTED
   CONFIRMED
   FAILED
+  ABANDONED
 }
 
 /// Durable queue row: one per trace that should be published to
@@ -1490,12 +1494,18 @@ model TracePublication {
   /// Trace id returned by the publish_trace write, used to re-check chain state.
   submittedTraceId BigInt?
   confirmedAt      DateTime?
+  marketWaitSince  DateTime?               @db.Timestamptz(3)
+  failedAt         DateTime?               @db.Timestamptz(3)
+  requeueCount     Int                     @default(0)
+  resolvedBy       String?
+  resolution       String?
   createdAt        DateTime               @default(now())
   updatedAt        DateTime               @updatedAt
 
   trace ReasoningTrace @relation(fields: [traceId], references: [id], onDelete: Cascade)
 
   @@index([status, nextAttemptAt])
+  @@index([status, failedAt])
   @@map("trace_publications")
 }
 

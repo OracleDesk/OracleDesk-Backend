@@ -17,8 +17,11 @@
  * in-process single-flight) and pure evaluation (`evaluateTransfer`), so
  * payment claims verify before taking Postgres advisory locks.
  */
-import { Address, MuxedAccount, rpc, scValToNative, StrKey, xdr } from '@stellar/stellar-sdk';
+import { Address, MuxedAccount, rpc, scValToNative, StrKey, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { AppError } from '../middlewares/error.middleware';
+import { getHistoryReader } from './stellar/history-reader';
+import { config } from '../config';
+import { getRedis } from '../lib/redis';
 import { logger } from '../lib/logger';
 import { prisma } from '../lib/prisma';
 import {
@@ -60,6 +63,7 @@ export interface TxFacts {
   txSource: { base: string; id: string; muxed: boolean };
   memo: TxMemo;
   direct: DirectCall | null;
+  source?: 'rpc' | 'history';
 }
 
 export interface VerifiedTransfer {
@@ -79,6 +83,7 @@ export interface VerifiedTransfer {
   createdAt: number | null;
   /** Set when a single direct-call envelope disagreed with the events. */
   envelopeMismatch: boolean;
+  source?: 'rpc' | 'history';
 }
 
 export interface ExpectedTransfer {
@@ -207,6 +212,8 @@ export function setTransactionReader(next: TransactionReader): TransactionReader
 }
 
 interface SerializedTxFacts {
+  factsVersion: 2;
+  source: 'rpc' | 'history';
   createdAt: number | null;
   transfers: Array<Omit<SacTransfer, 'amount'> & { amount: string }>;
   txSource: { base: string; id: string; muxed: boolean };
@@ -216,6 +223,8 @@ interface SerializedTxFacts {
 
 function serializeFactsPayload(facts: TxFacts): SerializedTxFacts {
   return {
+    factsVersion: 2,
+    source: facts.source ?? 'rpc',
     createdAt: facts.createdAt,
     transfers: facts.transfers.map((t) => ({ ...t, amount: t.amount.toString() })),
     txSource: facts.txSource,
@@ -232,7 +241,7 @@ function deserializeFactsRow(row: {
 }): TxFacts | null {
   if (row.status !== 'SUCCESS' && row.status !== 'FAILED') return null;
   const payload = row.facts as Partial<SerializedTxFacts> | null;
-  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.transfers)) return null;
+  if (!payload || typeof payload !== 'object' || payload.factsVersion !== 2 || !Array.isArray(payload.transfers)) return null;
   try {
     return {
       txHash: row.txHash,
@@ -246,6 +255,7 @@ function deserializeFactsRow(row: {
         amount: BigInt(t.amount),
         toMuxedId: t.toMuxedId ?? null,
         opIndex: t.opIndex ?? null,
+        eventIndex: t.eventIndex,
         asset: t.asset ?? null,
       })),
       txSource: payload.txSource ?? { base: '', id: '0', muxed: false },
@@ -259,6 +269,7 @@ function deserializeFactsRow(row: {
             rawFrom: payload.direct.rawFrom,
           }
         : null,
+      source: payload.source === 'history' ? 'history' : 'rpc',
     };
   } catch {
     return null;
@@ -323,7 +334,7 @@ export function setTxFactsStoreForTest(store: TxFactsDbStore | null): TxFactsDbS
  */
 export async function fetchTxFacts(
   txHash: string,
-  opts?: { signal?: AbortSignal },
+  opts?: { signal?: AbortSignal; notBefore?: number; userId?: string },
 ): Promise<TxFacts> {
   const hash = txHash.toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(hash)) {
@@ -331,6 +342,7 @@ export async function fetchTxFacts(
   }
 
   let response: rpc.Api.GetTransactionResponse;
+  let factSource: 'rpc' | 'history' = 'rpc';
   try {
     response = await withTimeout(
       'rpc-read',
@@ -350,7 +362,39 @@ export async function fetchTxFacts(
   }
 
   if (response.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
-    throw fail('PAYMENT_NOT_FOUND', 'Payment transaction not found. If you just paid, wait a few seconds and retry.');
+    const oldest = Number((response as any).oldestLedgerCloseTime ?? 0);
+    const mayBeOld = !opts?.notBefore || (oldest > 0 && opts.notBefore < oldest - config.PAYMENT_HISTORY_EDGE_SECONDS);
+    if (mayBeOld) {
+      const history = getHistoryReader();
+      if (!history) throw fail('PAYMENT_BEYOND_RETENTION', 'This payment may be older than the RPC verification window. Contact support with the transaction hash.');
+      try {
+        const userKey = opts?.userId ?? 'anonymous';
+        const minuteKey = `payhist:${userKey}:${Math.floor(Date.now() / 3_600_000)}`;
+        let historyCount: number;
+        try {
+          const redis = getRedis();
+          historyCount = await redis.incr(minuteKey);
+          if (historyCount === 1) await redis.expire(minuteKey, 3_600);
+        } catch {
+          throw new AppError(503, 'PAYMENT_HISTORY_UNAVAILABLE', 'Payment history rate limiter is unavailable');
+        }
+        if (historyCount > config.PAYMENT_HISTORY_MAX_PER_USER_PER_HOUR) {
+          throw new AppError(429, 'PAYMENT_HISTORY_RATE_LIMITED', 'Payment history lookup limit reached');
+        }
+        response = await withTimeout('history-read', () => history.getTransaction(hash), { signal: opts?.signal });
+        if (response.status === rpc.Api.GetTransactionStatus.NOT_FOUND) throw fail('PAYMENT_NOT_FOUND', 'Payment transaction not found. If you just paid, wait a few seconds and retry.');
+        factSource = 'history';
+        if (response.status === rpc.Api.GetTransactionStatus.SUCCESS && response.envelopeXdr) {
+          const calculated = TransactionBuilder.fromXDR(response.envelopeXdr.toXDR('base64'), config.STELLAR_NETWORK_PASSPHRASE).hash().toString('hex').toLowerCase();
+          if (calculated !== hash) throw new AppError(502, 'CHAIN_TX_HASH_MISMATCH', 'History transaction envelope does not match the requested hash');
+        }
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+        throw new AppError(502, 'CHAIN_READ_FAILED', 'Could not reach the payment history source');
+      }
+    } else {
+      throw fail('PAYMENT_NOT_FOUND', 'Payment transaction not found. If you just paid, wait a few seconds and retry.');
+    }
   }
 
   const anyResponse = response as any;
@@ -367,6 +411,7 @@ export async function fetchTxFacts(
       txSource: { base: '', id: '0', muxed: false },
       memo: { type: 'none', value: null },
       direct: null,
+      source: factSource,
     };
   }
 
@@ -406,6 +451,7 @@ export async function fetchTxFacts(
     txSource,
     memo,
     direct,
+    source: factSource,
   };
 }
 
@@ -418,7 +464,7 @@ export async function fetchTxFacts(
  */
 export async function getTxFacts(
   txHash: string,
-  opts?: { signal?: AbortSignal },
+  opts?: { signal?: AbortSignal; notBefore?: number; userId?: string },
 ): Promise<TxFacts> {
   const hash = txHash.toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(hash)) {
@@ -561,7 +607,17 @@ export function evaluateTransfer(
     toMuxedId,
     createdAt: facts.createdAt,
     envelopeMismatch,
+    source: facts.source ?? 'rpc',
   };
+}
+
+/** Fetches immutable facts and evaluates them against one payment claim. */
+export async function verifyUsdcTransfer(
+  expected: ExpectedTransfer,
+  opts?: { signal?: AbortSignal; userId?: string; notBefore?: number },
+): Promise<VerifiedTransfer> {
+  const facts = await getTxFacts(expected.txHash, opts);
+  return evaluateTransfer(facts, expected);
 }
 
 /**

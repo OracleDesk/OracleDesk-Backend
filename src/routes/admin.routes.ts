@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { getTracePublication, listFailedTracePublications, postAbandonTracePublication, postBulkRequeueTracePublications, postRequeueTracePublication } from '../controllers/trace-publication-admin.controller';
 import { requireAuth, requirePermission, requireStepUp } from '../middlewares/auth.middleware';
 import { cachePolicy } from '../middlewares/cache.middleware';
 import { getPortfolio, getPositions } from '../controllers/portfolio.controller';
@@ -53,6 +54,12 @@ import {
 const router = Router();
 
 router.use(requireAuth);
+
+router.get('/trace-publications', requirePermission('admin.read'), listFailedTracePublications);
+router.get('/trace-publications/:id', requirePermission('admin.read'), getTracePublication);
+router.post('/trace-publications/requeue', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postBulkRequeueTracePublications);
+router.post('/trace-publications/:id/requeue', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postRequeueTracePublication);
+router.post('/trace-publications/:id/abandon', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postAbandonTracePublication);
 
 // Admin management (#49). Reading the admin list and audit trail requires
 // step-up; grant/revoke additionally require admin.manage. The service writes

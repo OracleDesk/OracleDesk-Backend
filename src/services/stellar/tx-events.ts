@@ -3,6 +3,8 @@ import { AppError } from '../../lib/app-error';
 
 export interface ExtractedEvent {
   opIndex: number;
+  /** Position in the operation's complete event list, before filtering. */
+  eventIndex: number;
   contractId: string;
   topics: xdr.ScVal[];
   data: xdr.ScVal;
@@ -29,28 +31,28 @@ export function contractIdOf(event: xdr.ContractEvent): string | null {
   return Address.fromScAddress(id as xdr.ScAddress).toString();
 }
 
-function parseEvent(raw: xdr.ContractEvent | string, opIndex: number, source: ExtractedEvent['source']): ExtractedEvent | null | undefined {
+function parseEvent(raw: xdr.ContractEvent | string, opIndex: number, eventIndex: number, source: ExtractedEvent['source']): ExtractedEvent | null | undefined {
   const event = typeof raw === 'string' ? xdr.ContractEvent.fromXDR(raw, 'base64') : raw;
   if (event.type().name !== 'contract') return undefined;
   const contractId = contractIdOf(event);
   if (!contractId) return null;
   const body = event.body().v0();
-  return { opIndex, contractId, topics: body.topics(), data: body.data(), source };
+  return { opIndex, eventIndex, contractId, topics: body.topics(), data: body.data(), source };
 }
 
 function readEvents(groups: (xdr.ContractEvent | string)[][], source: ExtractedEvent['source']): { events: ExtractedEvent[]; skipped: number } {
   const events: ExtractedEvent[] = [];
   let skipped = 0;
   groups.forEach((group, opIndex) => {
-    for (const raw of group) {
+    group.forEach((raw, eventIndex) => {
       try {
-        const event = parseEvent(raw, opIndex, source);
+        const event = parseEvent(raw, opIndex, eventIndex, source);
         if (event) events.push(event);
         else if (event === null) skipped++;
       } catch {
         skipped++;
       }
-    }
+    });
   });
   return { events, skipped };
 }
@@ -102,5 +104,8 @@ export function extractContractEvents(input: TxEventsInput): Extraction {
       });
     }
   }
-  return { events: sources.includes('rpc-field') ? fieldEvents : metaEvents, metaVersion, sources, skipped };
+  // Meta carries the canonical per-operation position, including entries the
+  // RPC convenience field may omit. Compare event contents above, but keep
+  // the meta indices whenever both representations are present.
+  return { events: sources.includes('meta') ? metaEvents : fieldEvents, metaVersion, sources, skipped };
 }

@@ -25,7 +25,7 @@ import {
   userPaymentLockKey,
 } from './subscription.service';
 import { currentPrice } from './pricing';
-import { verifyUsdcTransfer, VerifiedTransfer } from './payment-verification.service';
+import { evaluateTransfer, getTxFacts, TxFacts, verifyUsdcTransfer, VerifiedTransfer } from './payment-verification.service';
 
 export interface PaymentIntentView {
   instructions: { recipient: string; amountRaw: string; memo: { type: 'text'; value: string }; muxedRecipient: string | null; preferred: 'memo' | 'muxed' };
@@ -230,7 +230,7 @@ export async function submitPaymentIntent(params: {
 
     let phaseA: PhaseAOutcome;
     try {
-      const facts = await getTxFacts(txHash);
+      const facts = await getTxFacts(txHash, { notBefore: Math.floor(initial.createdAt.getTime() / 1000), userId });
       phaseA = facts.status === 'FAILED' ? { kind: 'FAILED', facts } : { kind: 'SUCCESS', facts };
     } catch (err) {
       if (err instanceof AppError && err.code === 'PAYMENT_NOT_FOUND') {
@@ -436,6 +436,13 @@ export async function confirmPendingPaymentIntents(now = new Date()): Promise<{ 
         txHash: intent.txHash,
       });
     } catch (err) {
+      if (err instanceof AppError && err.code === 'PAYMENT_BEYOND_RETENTION') {
+        await prisma.paymentIntent.updateMany({
+          where: { id: intent.id, status: PaymentIntentStatus.PENDING_PAYMENT },
+          data: { status: PaymentIntentStatus.EXPIRED, expiredAt: now, nextAttemptAt: null, failureCode: 'BEYOND_RETENTION' },
+        });
+        continue;
+      }
       logger.warn({ err, intentId: intent.id }, 'Payment intent confirmation failed; will retry');
     }
   }
@@ -443,6 +450,7 @@ export async function confirmPendingPaymentIntents(now = new Date()): Promise<{ 
   const abandoned = await prisma.paymentIntent.updateMany({
     where: {
       status: PaymentIntentStatus.PENDING_PAYMENT,
+      failureCode: null,
       expiresAt: { lt: staleBefore },
       attempts: { gte: config.PAYMENT_INTENT_MAX_ATTEMPTS },
     },

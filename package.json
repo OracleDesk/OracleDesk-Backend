@@ -23,6 +23,7 @@
     "verify:report": "node -r ts-node/register/transpile-only scripts/verify-report.ts",
     "lint:migrations": "bash scripts/lint-migrations.sh",
     "repair:foreign-trace-links": "tsx scripts/repair-foreign-trace-links.ts",
+    "backfill:payment-claim-index": "tsx scripts/backfill-payment-claim-index.ts",
     "backfill:dedup-tokens": "tsx scripts/backfill-dedup-tokens.ts",
     "db:seed": "tsx prisma/seed.ts",
     "db:reset": "prisma migrate reset --force --skip-seed && npm run db:seed",

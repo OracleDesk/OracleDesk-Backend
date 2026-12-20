@@ -149,3 +149,19 @@ workflow input `allow_breaking_migrations: true`, which makes
 The drop is not reversible in place. Before the contract is applied, roll back
 by reverting the release. After it, restore the float columns only from a
 backup; the application no longer needs them, so prefer rolling forward.
+
+## SAC transfer claim identity (#510)
+
+Claims are now identified by `(txHash, opIndex, eventIndex)`, where
+`eventIndex` is the position in the complete operation event list before
+filtering non-contract events. New cache payloads use `factsVersion: 2`; v1
+cache entries are refetched instead of assigning an index by guesswork. New
+receipts use document version 2 and `eventIndexScheme: "op-events-v1"`.
+Version 1 receipts remain signature-verifiable; redemption maps their event
+references against current chain facts before claiming them.
+
+After deploying the claim-version migration, preview unresolved old claims
+with `npm run backfill:payment-claim-index`. Review `MISMATCH` and
+`UNRESOLVABLE` rows; those operations remain blocked from new v2 claims. Run
+`npm run backfill:payment-claim-index -- --apply` only after reviewing the
+preview. The script is dry-run by default.

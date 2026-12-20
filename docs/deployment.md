@@ -51,6 +51,18 @@ so all replicas can schedule it safely. It is bounded by
 `PAYMENT_INTENT_MAX_ATTEMPTS`. Set `PAYMENT_INTENT_CONFIRM_ENABLED=false` to
 pause it without blocking interactive `POST /…/submit` calls.
 
+## Payment history verification (#515)
+
+`PAYMENT_HISTORY_SOURCE` defaults to `none`. Set it to `rpc-archive` and set
+`PAYMENT_HISTORY_RPC_URL` to a Stellar RPC endpoint with longer retention to
+allow old payment hashes to be verified. History reads have a separate
+`history-read` bulkhead (`BULKHEAD_HISTORY_READ`, `TIMEOUT_HISTORY_READ_MS`)
+and are limited per user by `PAYMENT_HISTORY_MAX_PER_USER_PER_HOUR`. The
+`PAYMENT_HISTORY_EDGE_SECONDS` grace avoids sending transactions near the RPC
+retention boundary to the archive prematurely. With no history source, a
+transaction that may have aged out reports `PAYMENT_BEYOND_RETENTION` for
+support follow-up.
+
 ## Rollback
 
 Roll back the Helm release to the previous revision. If the new release added
