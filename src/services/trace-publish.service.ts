@@ -31,6 +31,7 @@ import {
   createKek,
 } from './trace-crypto.service';
 import crypto from 'node:crypto';
+import { CreatedIdUnresolvedError, resolveCreatedId } from './stellar/created-ids';
 
 /**
  * Completion handler for `trace.publish` outbox rows (#35): links the landed
@@ -46,7 +47,18 @@ export async function handleTracePublishOutcome(
 ): Promise<void> {
   const traceId = row.refId;
   if (!traceId || outcome.status !== 'SUCCESS') return;
-  const onChainTraceId = BigInt(String(outcome.value ?? '0'));
+  const trace = await ctx.tx.reasoningTrace.findUnique({ where: { id: traceId }, select: { market: { select: { onChainMarketId: true } }, agentWallet: true } });
+  const onChainTraceId = await resolveCreatedId('trace', {
+    confirmedTx: outcome.confirmedTx,
+    txHashes: [outcome.txHash, row.landedHash, row.hash].filter((hash): hash is string => Boolean(hash)),
+    db: ctx.tx,
+    match: { marketId: trace?.market?.onChainMarketId ?? undefined, agent: trace?.agentWallet ?? undefined },
+  });
+  if (onChainTraceId === null) throw new CreatedIdUnresolvedError('trace.publish', { outboxId: row.id, traceId });
+  if (outcome.value != null && BigInt(String(outcome.value)) !== onChainTraceId) {
+    logger.error({ outboxId: row.id, traceId, returnValue: String(outcome.value), eventId: onChainTraceId.toString() }, 'trace.publish return value disagrees with TracePublished event');
+    throw new CreatedIdUnresolvedError('trace.publish.mismatch', { outboxId: row.id, traceId });
+  }
   await ctx.tx.reasoningTrace.updateMany({
     where: { id: traceId, onChainTraceId: null },
     data: {

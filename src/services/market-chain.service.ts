@@ -35,6 +35,8 @@ import { pinJson, prepareDocument } from './ipfs.service';
 import { revealPriceSpec } from './price-resolution.service';
 import type { QuestionResolutionBlock } from './resolvability.service';
 import { AppError } from '../middlewares/error.middleware';
+import { CONTRACTS } from '../config/contracts';
+import { CreatedIdUnresolvedError, resolveCreatedId } from './stellar/created-ids';
 import {
   claimCreation,
   discoverLandedMarket,
@@ -69,7 +71,17 @@ export async function handleMarketCreateOutcome(
     return;
   }
 
-  const onChainMarketId = BigInt(String(outcome.value ?? '0'));
+  const onChainMarketId = await resolveCreatedId('market', {
+    confirmedTx: outcome.confirmedTx,
+    txHashes: [outcome.txHash, row.landedHash, row.hash].filter((hash): hash is string => Boolean(hash)),
+    db: ctx.tx,
+    match: { creator: CONTRACTS.treasury },
+  });
+  if (onChainMarketId === null) throw new CreatedIdUnresolvedError('market.create', { outboxId: row.id });
+  if (outcome.value != null && BigInt(String(outcome.value)) !== onChainMarketId) {
+    logger.error({ outboxId: row.id, returnValue: String(outcome.value), eventId: onChainMarketId.toString() }, 'market.create return value disagrees with MarketCreated event');
+    throw new CreatedIdUnresolvedError('market.create.mismatch', { outboxId: row.id });
+  }
   const existing = await ctx.tx.market.findUnique({ where: { id: marketId }, select: { onChainMarketId: true } });
   if (!existing) return;
   if (existing.onChainMarketId != null) {
@@ -363,7 +375,8 @@ export async function prepareMarketCommitment(
  */
 export async function submitMarketCreation(
   market: Market,
-  prep: PreparedMarketCommitment,
+  prep: MarketCommitment,
+  plan?: SeedPlan,
 ): Promise<WriteResult<bigint>> {
   const { spec, resolutionHashBytes, resolutionHashHex, doc, docName } = prep;
   // ── Dry-run path: claim and discover, but never move attempt past CLAIMED (#41) ──
@@ -379,11 +392,11 @@ export async function submitMarketCreation(
       const result = await agentCreateMarket({
         question_hash: Buffer.from(prep.questionHash, 'hex'),
         resolution_hash: prep.resolutionHashBytes,
-        meta_uri: prep.metaUri,
+        meta_uri: `ipfs://${prep.questionCid}`,
         category: toContractCategoryValue(market.category),
         close_time: BigInt(Math.floor(market.expiryTimestamp.getTime() / 1000)),
-        seed_amount: prep.seedRaw,
-        initial_yes_bps: prep.initialYesBps,
+        seed_amount: seed,
+        initial_yes_bps: openBps,
       });
 
       logger.info(
@@ -474,8 +487,8 @@ export async function submitMarketCreation(
         meta_uri: metaUri,
         category: toContractCategoryValue(market.category),
         close_time: BigInt(Math.floor(market.expiryTimestamp.getTime() / 1000)),
-        seed_amount: prep.seedRaw,
-        initial_yes_bps: prep.initialYesBps,
+        seed_amount: seed,
+        initial_yes_bps: openBps,
       },
       undefined,
       { kind: 'market.create', refId: market.id },
@@ -530,7 +543,7 @@ export async function submitMarketCreation(
     if (err instanceof ChainError && err.contractError && CAP_RACE_ERRORS.has(err.contractError)) {
       await writeAgentLog({
         agentType: 'MARKET_MAKER', level: 'WARN', action: 'SEED_CAP_RACE', marketId: market.id,
-        data: { contractError: err.contractError, seedRaw: prep.seedRaw.toString() },
+        data: { contractError: err.contractError, seedRaw: seed.toString() },
       }).catch(() => undefined);
     }
     throw err;
