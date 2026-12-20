@@ -24,7 +24,7 @@ import { config } from '../config';
 import { AppError } from '../middlewares/error.middleware';
 import { pinJson } from '../services/ipfs.service';
 import { anchorRefs } from '../services/pin-ledger.service';
-import { publishTrace, revealTrace, ExpiredError, ChainPendingError } from '../services/chain.service';
+import { publishTrace, publishDecisionTrace, revealTrace, ExpiredError, ChainPendingError } from '../services/chain.service';
 import { ChainError } from '../services/stellar/errors';
 import { AgentPausedError } from '../services/agent-controls.service';
 import { agentSigner } from '../services/stellar/clients';
@@ -35,6 +35,8 @@ import { config as appConfig } from '../config';
 import { loadKeks, sealTrace, type TracePublicPart } from '../services/trace-crypto.service';
 import { canonicalBytesStrict } from '../utils/hash.util';
 import { classifyMarketLanding } from '../services/market-landing.service';
+import { findExistingPublication, type ExistenceInput, type ExistenceResult } from '../services/trace-existence.service';
+import { revealableSalt } from '../lib/trace-commitment';
 
 const S = TracePublicationStatus;
 
@@ -58,6 +60,7 @@ export interface TracePublisher {
       action: string;
       trace_hash: Buffer;
       ipfs_cid: string;
+      decision_hash?: Buffer;
     },
     ref?: { kind: string; refId: string },
   ): Promise<{ mode: 'dry-run' | 'live'; value: bigint; txHash: string | null }>;
@@ -65,13 +68,21 @@ export interface TracePublisher {
 
 export const defaultPublisher: TracePublisher = {
   agent: () => agentSigner().publicKey as string,
-  publish: (args, ref) => publishTrace({ agent: agentSigner().publicKey as string, ...args }, undefined, undefined, ref),
+  publish: (args, ref) => args.decision_hash
+    ? publishDecisionTrace({ agent: agentSigner().publicKey as string, market_id: args.market_id,
+      action: { tag: args.action.startsWith('sell') ? 'Sell' : 'Buy', values: undefined },
+      trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, decision_hash: args.decision_hash }, undefined, ref)
+    : publishTrace({ agent: agentSigner().publicKey as string, ...args,
+      action: { tag: args.action.startsWith('sell') ? 'Sell' : 'Buy', values: undefined } as any }, undefined, undefined, ref),
 };
 
 export interface PublicationRow {
   id: string;
   traceId: string;
   action: string;
+  mode: string;
+  decisionAbandoned: boolean;
+  createdAt: Date;
   payload: unknown;
   status: TracePublicationStatus;
   attempts: number;
@@ -365,7 +376,7 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
         if (trace.onChainTraceId != null) return confirm(ctx, row, trace.onChainTraceId, true);
         const exists = await ctx.existence({ traceId: row.traceId, marketId: trace.market.onChainMarketId,
           traceHash: trace.traceHash, agent: ctx.publisher.agent() });
-        if (exists.kind === 'FOUND') return confirm(ctx, row, exists.onChainTraceId, false);
+        if (exists.kind === 'FOUND' && row.mode !== 'decision') return confirm(ctx, row, exists.onChainTraceId, false);
         if (exists.kind === 'IN_FLIGHT' || exists.kind === 'UNKNOWN') {
           await update(ctx, row.id, {
             lastError: exists.kind === 'IN_FLIGHT' ? 'DUPLICATE_CHECK_IN_FLIGHT' : `DUPLICATE_CHECK_INCOMPLETE:${exists.reason}`,
@@ -435,6 +446,8 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
           action: row.action,
           trace_hash: Buffer.from(trace.traceHash, 'hex'),
           ipfs_cid: trace.ipfsCid,
+          ...(row.mode === 'decision' && typeof (row.payload as any)?.decisionHash === 'string'
+            ? { decision_hash: Buffer.from((row.payload as any).decisionHash, 'hex') } : {}),
         },
         // #35: the trace.publish completion handler links onChainTraceId even
         // when this worker dies before its own confirm step runs.

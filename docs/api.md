@@ -6,6 +6,8 @@ source of truth for anything on-chain; this API never overrides them.
 
 Base URL: `/api/v1` (liveness is `/livez`, readiness is `/readyz`).
 
+Chain safety errors: `TREASURY_MODE_BLOCKED` (HTTP 423) means the on-chain treasury mode or signer policy refuses the operation. `TRACE_POLICY_UNSATISFIABLE` (HTTP 409) means trace policy requires decision-backed trades but the deployed registry cannot consume decision-bearing traces.
+
 ## Conventions
 
 ### Envelope

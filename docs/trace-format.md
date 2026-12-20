@@ -194,3 +194,5 @@ documents without `kind` are recognized from the `agent`, `reasoning`, and
 `timestamp` shape. Consumers must classify by discriminator and shape because
 both families use `schemaVersion: 2`. The backend schema endpoint publishes
 both families separately.
+
+Backend v2 decision-backed trades include `decisionBacking` with the treasury decision hash and the frozen collateral, minimum shares, limit price, and ledger deadline. The registry records the hash with `publish_decision_trace`; the treasury consumes the matching trace atomically through `agent_buy_traced` or `agent_sell_traced`.

@@ -69,7 +69,7 @@ export interface SizingRecord {
   finalRaw: string;
   binding: SizingBinding;
   safetyBps: number;
-  budget: Record<string, string>;
+  budget: Record<string, string | string[]>;
   /** Ledger view the decision was made against (#266). */
   priceAsOf: PriceAsOf;
 }
@@ -214,7 +214,7 @@ export async function runTraderPolicy(
   // Circuit breaker: abort the scan if too many consecutive stale-price markets (#266).
   let consecutiveStale = 0;
   const scheduled = await runMarketAnalyses(
-    activeMarkets.map((market) => ({ marketId: market.id, deadlineAt: env.clock.now().getTime() + config.TRADER_MARKET_DEADLINE_MS })),
+    activeMarkets.map((market) => ({ marketId: market.id, deadlineAt: env.clock.now().getTime() + config.TRADER_MARKET_DEADLINE_MS, budgetMs: config.TRADER_MARKET_DEADLINE_MS })),
     async (task, marketSignal) => {
       const market = activeMarkets.find((candidate) => candidate.id === task.marketId);
       if (!market) throw new Error(`market ${task.marketId} disappeared from candidate set`);
@@ -392,7 +392,7 @@ export async function analyzeMarket(
     // Treasury caps, in base units, before any trace exists (#76). Floats stop
     // here: Kelly and correlation are display-USDC inputs, the order is raw.
     const kellyRaw = usdcFromNumber(kellyResult.betSize);
-    const correlationRaw = usdcFromNumber(Math.max(0, correlation.adjustedPositionSize));
+    const correlationRaw = correlation.adjustedPositionSize > 0n ? correlation.adjustedPositionSize : 0n;
     const exposure = await env.marketExposure(market.id);
     const headroomRaw = budget.maxMarketRaw > exposure.totalRaw ? budget.maxMarketRaw - exposure.totalRaw : 0n;
     const clamped = clampSize(correlationRaw, budget, headroomRaw, params.headroomSafetyBps);
@@ -434,6 +434,7 @@ export async function analyzeMarket(
       amount,
       amountRaw: clamped.sizeRaw,
       price,
+      conservativeProb,
       marketProb,
       edge,
       kelly: kellyResult.halfKelly,
@@ -471,4 +472,17 @@ export async function analyzeMarket(
     });
     return finish('MARKET_ANALYSIS_FAILED');
   }
+}
+
+/** Restored per-market orchestration entry used by the bounded scheduler. */
+export async function analyzeAndTradeMarket(
+  env: TraderEnv,
+  params: TraderParams,
+  cycle: CycleBudget,
+  market: MarketView,
+  signals: AggregatedSignals,
+  recordDecision: (decision: Omit<DecisionRecord, 'cycleId'>) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  return analyzeMarket(env, params, cycle, market, signals, recordDecision, signal);
 }

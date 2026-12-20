@@ -18,9 +18,10 @@ import { processPublication } from '../jobs/trace-publication.worker';
 import type { TraceAction } from '../lib/trace-actions';
 import { fetchVerifiedBytes, pinJson, prepareDocument } from './ipfs.service';
 import { anchorRefs } from './pin-ledger.service';
-import { commitTrace, publishTrace, revealTrace } from './chain.service';
+import { commitTrace, publishTrace, publishDecisionTrace, revealTrace } from './chain.service';
 import type { AgentScope } from './agent-controls.service';
 import { agentSigner } from './stellar/clients';
+import type { TraceAction as RegistryTraceAction } from '../generated/reasoning-registry';
 import type { TraceVerification } from '../types';
 import { TraceDocV1 } from '../schemas/trace';
 import {
@@ -57,13 +58,14 @@ export async function handleTracePublishOutcome(
     },
   });
   await ctx.tx.tracePublication.updateMany({
-    where: { traceId, status: { in: ['AWAITING_MARKET', 'READY', 'SUBMITTED'] } },
+    where: { traceId, status: { in: ['AWAITING_PIN', 'AWAITING_MARKET', 'READY', 'SUBMITTED'] } },
     data: { status: 'CONFIRMED', confirmedAt: new Date(), lastError: null },
   });
   await anchorRefs('TRACE', traceId, `trace:${onChainTraceId.toString()}`);
 }
 
 registerHandler('trace.publish', handleTracePublishOutcome);
+registerHandler('trace.decision', handleTracePublishOutcome);
 
 registerHandler('trace.commit', async (row, outcome, ctx) => {
   if (!row.refId) return;
@@ -122,6 +124,43 @@ export async function enqueueTracePublication(
     );
   }
   return { id: row.id };
+}
+
+/** Pins and confirms a decision-bearing trace before an agent buy is allowed. */
+export async function publishDecisionTraceInline(params: {
+  traceId: string; payload: Record<string, unknown>; action: TraceAction; marketId: bigint; decisionHash: Buffer;
+  frozen: { collateralIn: bigint; minSharesOut: bigint; limitPriceBps: number; deadline: bigint };
+}): Promise<bigint | null> {
+  const json = { ...params.payload, schemaVersion: 2, decisionBacking: { decisionHash: params.decisionHash.toString('hex'),
+    collateralIn: params.frozen.collateralIn.toString(), minSharesOut: params.frozen.minSharesOut.toString(),
+    limitPriceBps: params.frozen.limitPriceBps, deadline: params.frozen.deadline.toString(),
+  } };
+  const publication = await prisma.tracePublication.upsert({
+    where: { traceId: params.traceId },
+    create: { traceId: params.traceId, action: params.action, payload: printable(json) as Prisma.InputJsonValue, mode: 'decision' },
+    update: { action: params.action, payload: printable(json) as Prisma.InputJsonValue, mode: 'decision', status: 'AWAITING_PIN', lastError: null },
+  });
+  if (config.CHAIN_EXECUTION_MODE === 'dry-run') return null;
+  const pinned = await pinJson(json, `oracledesk-trace-${params.traceId}`, { owner: { kind: 'TRACE', id: params.traceId } });
+  const action: RegistryTraceAction = { tag: params.action.startsWith('sell') ? 'Sell' : 'Buy', values: undefined };
+  const submit = publishDecisionTrace({
+    agent: agentSigner().publicKey as string,
+    market_id: params.marketId,
+    action,
+    trace_hash: Buffer.from(pinned.hash, 'hex'),
+    ipfs_cid: pinned.cid,
+    decision_hash: params.decisionHash,
+  }, undefined, { kind: 'trace.decision', refId: params.traceId });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const result = await Promise.race([
+    submit,
+    new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new AppError(409, 'TRACE_NOT_CONFIRMED', 'Decision trace was not confirmed before the trade deadline')), config.TRACE_BACKING_WAIT_MS); }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
+  if (result.mode !== 'live') return null;
+  await prisma.reasoningTrace.update({ where: { id: params.traceId }, data: { ipfsCid: pinned.cid, traceHash: pinned.hash, onChainTraceId: result.value, verified: true } });
+  await prisma.tracePublication.update({ where: { id: publication.id }, data: { status: 'CONFIRMED', confirmedAt: new Date(), submittedTraceId: result.value, submittedTxHash: result.txHash, lastError: null } });
+  await anchorRefs('TRACE', params.traceId, `trace:${result.value.toString()}`);
+  return result.value;
 }
 
 export interface TraceCheckInput {

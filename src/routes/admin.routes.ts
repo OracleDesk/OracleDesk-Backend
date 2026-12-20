@@ -19,6 +19,7 @@ import {
   getAgentDecisions,
   getAgentDecisionCycles,
   getAgentDecisionCycleFunnel,
+  getCronRuns,
   getReconciliationRun,
   getSpecCompat,
   getChainSigningKeys,
@@ -99,6 +100,7 @@ router.get('/portfolio/positions', requirePermission('admin.read'), cachePolicy(
 router.get('/crons/:job/runs', requirePermission('admin.read'), getCronRuns);
 router.get('/fees', requirePermission('admin.read'), getChainFeesReport);
 router.get('/execution-quality', requirePermission('admin.read'), getExecutionQuality);
+router.get('/price-markets/health', requirePermission('admin.read'), getPriceMarketsHealth);
 router.get('/disputes', requirePermission('disputes.manage'), getDisputes);
 router.post('/disputes/:id/ack', requirePermission('disputes.manage'), ackDispute);
 router.post('/disputes/:id/cancel-tx', requirePermission('disputes.manage'), cancelDisputeTx);
@@ -110,6 +112,7 @@ router.get('/reconciliation/runs/:id', requirePermission('reconciliation.run'), 
 router.post('/reconciliation/run', requirePermission('reconciliation.run'), triggerReconciliationRun);
 // Spec compatibility report from the boot gate (#34): read-only diagnostics.
 router.get('/chain/spec-compat', requirePermission('admin.read'), getSpecCompat);
+router.post('/chain/spec-compat/ack', requirePermission('admin.manage'), requireStepUp, ackSpecCompat);
 // Agent trace signing keys (#273): permission- and step-up-guarded only.
 router.get('/chain/signing-keys', requirePermission('chain.signing_keys'), requireStepUp, getChainSigningKeys);
 router.post('/chain/signing-keys/register', requirePermission('chain.signing_keys'), requireStepUp, registerChainSigningKey);

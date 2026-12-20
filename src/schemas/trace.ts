@@ -53,9 +53,6 @@ export const TraceDocV1 = z
   .strict();
 
 export type TraceDocV1 = z.infer<typeof TraceDocV1>;
-export const TraceDocV2 = TraceDocV1.extend({ schemaVersion: z.literal(2), hedgePredicates: z.array(HedgePredicateSchema).max(MAX_HEDGE_PREDICATES).nullable().optional() });
-export type TraceDocV2 = z.infer<typeof TraceDocV2>;
-
 const TraceV2Base = TraceDocV1.omit({ schemaVersion: true }).extend({
   schemaVersion: z.literal(2),
   sourcesUsed: z.array(z.object({
@@ -69,6 +66,13 @@ const TraceV2Base = TraceDocV1.omit({ schemaVersion: true }).extend({
   correlation: z.record(z.string(), z.unknown()).nullable(),
   corroboration: z.record(z.string(), z.unknown()).nullable(),
   hedgePredicates: z.array(HedgePredicateSchema).max(10).nullable(),
+  decisionBacking: z.object({
+    decisionHash: z.string().regex(/^[0-9a-f]{64}$/),
+    collateralIn: z.string().regex(/^\d+$/),
+    minSharesOut: z.string().regex(/^\d+$/),
+    limitPriceBps: z.number().int().min(1).max(10_000),
+    deadline: z.string().regex(/^\d+$/),
+  }).strict().optional(),
 });
 export const TraceDocV2 = TraceV2Base.strict();
 export type TraceDocV2 = z.infer<typeof TraceDocV2>;
@@ -81,13 +85,13 @@ export const AgentdTraceV2 = z.object({
 }).strict();
 
 export function buildTraceDocV2(
-  params: Parameters<typeof buildTraceDoc>[0] & { provenance: TraceDocV2['provenance']; forecast?: Record<string, unknown> | null; sizing?: Record<string, unknown> | null; seedPolicy?: Record<string, unknown> | null; correlation?: Record<string, unknown> | null; corroboration?: Record<string, unknown> | null; hedgePredicates?: HedgePredicate[] | null },
+  params: Parameters<typeof buildTraceDoc>[0] & { provenance: TraceDocV2['provenance']; forecast?: Record<string, unknown> | null; sizing?: Record<string, unknown> | null; seedPolicy?: Record<string, unknown> | null; correlation?: Record<string, unknown> | null; corroboration?: Record<string, unknown> | null; hedgePredicates?: HedgePredicate[] | null; decisionBacking?: TraceDocV2['decisionBacking'] },
   createdAt?: Date,
 ): TraceDocV2 {
   const v1 = buildTraceDoc({ ...params, createdAt: createdAt ?? params.createdAt } as Parameters<typeof buildTraceDoc>[0]);
   const richer = params.sourcesUsed as Array<Record<string, any>>;
   const sourcesUsed = v1.sourcesUsed.map((s, i) => ({ ...s, signalId: richer[i]?.signalId ?? null, url: richer[i]?.url ?? null, publisher: richer[i]?.publisher ?? null, publishedAt: richer[i]?.publishedAt ?? null }));
-  return TraceDocV2.parse({ ...v1, schemaVersion: 2, sourcesUsed, provenance: params.provenance, forecast: params.forecast ?? null, sizing: params.sizing ?? null, seedPolicy: params.seedPolicy ?? null, correlation: params.correlation ?? null, corroboration: params.corroboration ?? null, hedgePredicates: params.hedgePredicates ?? null });
+  return TraceDocV2.parse({ ...v1, schemaVersion: 2, sourcesUsed, provenance: params.provenance, forecast: params.forecast ?? null, sizing: params.sizing ?? null, seedPolicy: params.seedPolicy ?? null, correlation: params.correlation ?? null, corroboration: params.corroboration ?? null, hedgePredicates: params.hedgePredicates ?? null, ...(params.decisionBacking ? { decisionBacking: params.decisionBacking } : {}) });
 }
 
 export const ExitTraceDocV1 = z
@@ -265,9 +269,4 @@ export function buildTraceDoc(params: {
   };
 
   return TraceDocV1.parse(doc);
-}
-
-export function buildTraceDocV2(params: Parameters<typeof buildTraceDoc>[0], now = new Date()): TraceDocV2 {
-  const base = buildTraceDoc({ ...params, createdAt: params.createdAt ?? now });
-  return TraceDocV2.parse({ ...base, schemaVersion: 2, hedgePredicates: params.hedgePredicates ?? null });
 }

@@ -221,6 +221,16 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
         }
       }
     } else if (event.contractName === 'treasury') {
+      if (['TracePolicyChanged', 'TracePolicySet'].includes(event.eventName)) {
+        await cache.invalidateTag('treasury:trace-policy', event.ledger);
+      }
+      if (['ModeChanged', 'DrawdownPause', 'EmergencyMode', 'AgentsHalted', 'AgentsUnhalted'].includes(event.eventName)) {
+        await cache.invalidateTag('treasury:mode', event.ledger);
+      }
+      if (['AgentHalted', 'AgentPolicySet', 'AgentRemoved'].includes(event.eventName)) {
+        const address = String((event.params as Record<string, unknown> | null)?.agent ?? '');
+        if (address) await cache.invalidateTag(`treasury:agent:${address}`, event.ledger);
+      }
       if (
         [
           'TradeAuthorized',

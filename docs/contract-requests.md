@@ -1,5 +1,9 @@
 # Requests for the contracts repo
 
+## Decision-backed trade support
+
+The backend needs the reasoning registry to expose `consume_trace_for` and retain the decision hash associated with each published trace. The treasury's `agent_buy_traced` and `agent_sell_traced` calls verify that hash and consume the trace atomically. Until the deployed registry supports this capability, Required trace policy must refuse opening trades with `TRACE_POLICY_UNSATISFIABLE`.
+
 Things this repo would like changed in
 [OracleDesk-SmartContract](https://github.com/OracleDesk/OracleDesk-SmartContract)
 (`oracledesk-stellar/`). The backend works around each one; none of them

@@ -69,9 +69,9 @@ jobs:
           SHADOW_DATABASE_URL: postgresql://oracledesk:oracledesk@localhost:5432/oracledesk_shadow
       - name: Audit database constraints
         run: npx tsx scripts/audit-constraints.ts --json audit.json
-      - run: npm run build
       - name: Type-check source and tests
         run: npm run typecheck
+      - run: npm run build
 
       # #64: the contracts repo's x402 service runs against backend-produced
       # traces. Its dependencies are installed from the submodule's lockfile.

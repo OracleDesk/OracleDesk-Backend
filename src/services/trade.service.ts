@@ -4,7 +4,7 @@ import { logger } from '../lib/logger';
 import { AppError } from '../middlewares/error.middleware';
 import { AgentPausedError } from './agent-controls.service';
 import type { KellyResult, TradePayload, KellyInput } from '../types';
-import { agentBuy, commitTrace, getOnChainMarket, Outcomes, quoteBuy, wouldTripBreaker, ExpiredError } from './chain.service';
+import { agentBuy, agentBuyTraced, commitTrace, getOnChainMarket, Outcomes, quoteBuy, wouldTripBreaker, ExpiredError } from './chain.service';
 import { boundsColumns, buyWithinLimit, deadlinePassed } from './trade-bounds';
 import { ChainPendingError, TransactionError } from './stellar/errors';
 
@@ -13,7 +13,7 @@ const collateralOf = (payload: TradePayload): bigint => payload.amountRaw ?? usd
 import { isPermanentFailure } from './stellar/failures';
 import { registerHandler, type ChainTransactionRow, type CompletionContext, type CompletionOutcome } from './stellar/outbox';
 import { Prisma } from '@prisma/client';
-import { enqueueTracePublication } from './trace-publish.service';
+import { enqueueTracePublication, publishDecisionTraceInline } from './trace-publish.service';
 import { markTraceExecuted, retractTrace } from './trace-execution.service';
 import { attachTracePredicatesToPosition } from './hedge-predicate.service';
 import {
@@ -40,6 +40,10 @@ import { agentSigner } from './stellar/clients';
 import { TREASURY_CAP_ERRORS } from './treasury-budget.service';
 import { ChainError } from './stellar/errors';
 import { checkFillDiscrepancies, resolveAgentTradeFill, type AgentTradeFill } from './agent-fill.service';
+import { decisionHashBuy } from '../lib/decision-hash';
+import { timeoutFor } from './stellar/timebounds';
+import { planTradeBacking } from './trace-policy.service';
+import { placeControlHold, releaseControlHold } from './agent-controls.service';
 
 // ─── Risk constants ───
 const MAX_CORRELATED_EXPOSURE  = 0.05;   // 5% total correlated exposure
@@ -55,7 +59,7 @@ type TradeDb = Pick<Prisma.TransactionClient, 'trade' | 'position' | 'reasoningT
  */
 export class TradeBoundError extends AppError {
   constructor(
-    code: 'LIMIT_PRICE_UNREACHABLE' | 'TRADE_DEADLINE_PASSED' | 'EDGE_CONSUMED' | 'BREAKER_WOULD_TRIP',
+    code: 'LIMIT_PRICE_UNREACHABLE' | 'TRADE_DEADLINE_PASSED' | 'EDGE_CONSUMED' | 'BREAKER_WOULD_TRIP' | 'TRACE_BOUND_STALE',
     message: string,
     details: Record<string, unknown>,
   ) {
@@ -248,6 +252,12 @@ export async function executeTrade(payload: TradePayload): Promise<{
   trade: any;
   position: any;
 }> {
+  const backing = await planTradeBacking('TRADER');
+  if (backing === 'blocked') {
+    await placeControlHold('TRADER', { source: 'trace_policy', reason: 'treasury trace policy is Required but deployed trace registry capability is unavailable' });
+    throw new AppError(409, 'TRACE_POLICY_UNSATISFIABLE', 'Required trace backing is unavailable on the deployed contracts');
+  }
+  await releaseControlHold('TRADER', 'trace_policy', 'system', 'trace policy is satisfiable');
   // ── Step 1: Validate risk limits ──
   if (Math.abs(payload.edgeDetected) < MIN_EDGE_THRESHOLD) {
     throw new AppError(400, 'INSUFFICIENT_EDGE', 
@@ -302,8 +312,41 @@ export async function executeTrade(payload: TradePayload): Promise<{
     },
   });
 
+  let decisionBacking: { traceId: bigint; minSharesOut: bigint; limitPriceBps: number; deadline: bigint; decisionHash: Buffer } | null = null;
+  if (backing === 'traced') {
+    if (market.onChainMarketId === null || !payload.traceId || !payload.tracePayload) {
+      await prisma.trade.update({ where: { id: trade.id }, data: { status: 'CANCELLED', errorMessage: 'TRACE_POLICY_UNSATISFIABLE: trade has no on-chain market or decision trace' } });
+      throw new AppError(409, 'TRACE_POLICY_UNSATISFIABLE', 'Decision trace data is unavailable for this trade');
+    }
+    const collateralIn = collateralOf(payload);
+    const quote = await quoteBuy(market.onChainMarketId, payload.direction === 'YES' ? Outcomes.Yes : Outcomes.No, collateralIn);
+    const minSharesOut = (quote * (10_000n - AGENT_SLIPPAGE_BPS)) / 10_000n;
+    const deadline = payload.bounds?.deadline ?? BigInt(Math.floor(Date.now() / 1000) + config.TRADE_DECISION_TTL_SECONDS);
+    const limitPriceBps = payload.bounds?.limitPriceBps ?? priceToBps(payload.price);
+    const remaining = Number(deadline) - Math.floor(Date.now() / 1000);
+    if (remaining < Math.ceil(config.TRACE_BACKING_WAIT_MS / 1000) + timeoutFor('trade')) {
+      await prisma.trade.update({ where: { id: trade.id }, data: { status: 'CANCELLED', errorMessage: 'TRACE_BOUND_STALE: deadline cannot cover trace confirmation and trade submission' } });
+      throw new TradeBoundError('TRACE_BOUND_STALE', 'Decision deadline cannot cover trace confirmation and trade submission', { remaining });
+    }
+    const decisionHash = decisionHashBuy({ marketId: market.onChainMarketId, outcome: payload.direction, collateral: collateralIn, bound: minSharesOut, limitPriceBps, deadline });
+    if (config.CHAIN_EXECUTION_MODE === 'dry-run') {
+      logger.info({ marketId: payload.marketId, decisionHash: decisionHash.toString('hex'), plannedBacking: 'traced' }, 'dry-run: simulating regular agent_buy for a trace-backed plan');
+    } else {
+      let trace: bigint | null;
+      try {
+        trace = await publishDecisionTraceInline({ traceId: payload.traceId, payload: payload.tracePayload, action: tradeTraceAction(payload.direction), marketId: market.onChainMarketId, decisionHash,
+          frozen: { collateralIn, minSharesOut, limitPriceBps, deadline } });
+      } catch (err) {
+        await prisma.trade.update({ where: { id: trade.id }, data: { status: 'CANCELLED', errorMessage: `TRACE_NOT_CONFIRMED: ${String((err as Error)?.message ?? err).slice(0, 300)}` } });
+        throw err;
+      }
+      if (trace === null) throw new AppError(409, 'TRACE_NOT_CONFIRMED', 'Decision trace did not produce a confirmed on-chain id');
+      decisionBacking = { traceId: trace, minSharesOut, limitPriceBps, deadline, decisionHash };
+    }
+  }
+
   let commitRevealPlanned = false;
-  if (config.TRACE_COMMIT_REVEAL_ENABLED && config.CHAIN_EXECUTION_MODE !== 'dry-run' &&
+  if (!decisionBacking && config.TRACE_COMMIT_REVEAL_ENABLED && config.CHAIN_EXECUTION_MODE !== 'dry-run' &&
       payload.traceId && payload.tracePayload && market.onChainMarketId !== null &&
       supports('reasoningRegistry', 'commit_trace') && supports('reasoningRegistry', 'reveal_trace')) {
     try {
@@ -418,7 +461,7 @@ export async function executeTrade(payload: TradePayload): Promise<{
 
   while (true) {
     try {
-      const submitted = await submitTradeTransaction(payload, market, trade.id, rebuildAttempt);
+      const submitted = await submitTradeTransaction(payload, market, trade.id, rebuildAttempt, decisionBacking ?? undefined);
       txHash = submitted.txHash;
       dryRun = submitted.dryRun;
       fill = submitted;
@@ -436,7 +479,7 @@ export async function executeTrade(payload: TradePayload): Promise<{
           txHash: err.txHash,
           outboxId: err.outboxId,
         });
-        if (commitRevealPlanned && payload.traceId && payload.tracePayload) {
+        if (!decisionBacking && commitRevealPlanned && payload.traceId && payload.tracePayload) {
           await enqueueTracePublication({ traceId: payload.traceId, payload: payload.tracePayload,
             action: tradeTraceAction(payload.direction), mode: 'reveal' }).catch((publicationError) =>
             logger.warn({ traceId: payload.traceId, publicationError }, 'Committed trace reveal waits for trade recovery'));
@@ -546,7 +589,7 @@ export async function executeTrade(payload: TradePayload): Promise<{
             error: String(err),
           },
         );
-        if (commitRevealPlanned && payload.traceId && payload.tracePayload) {
+        if (!decisionBacking && commitRevealPlanned && payload.traceId && payload.tracePayload) {
           await enqueueTracePublication({ traceId: payload.traceId, payload: payload.tracePayload, action: tradeTraceAction(payload.direction), mode: 'reveal' }).catch((publicationError) =>
             logger.error({ traceId: payload.traceId, publicationError }, 'Failed to queue abandoned committed trace reveal'));
         }
@@ -594,7 +637,7 @@ export async function executeTrade(payload: TradePayload): Promise<{
 
   // ── Step 5: Queue the trace for publication to reasoning-registry (#131) ──
   // Durable: the worker pins, waits for the on-chain market and retries.
-  if (payload.traceId && payload.tracePayload) {
+  if (!decisionBacking && payload.traceId && payload.tracePayload) {
     try {
       await enqueueTracePublication({
         traceId: payload.traceId,
@@ -700,6 +743,7 @@ async function submitTradeTransaction(
   market: { id: string; onChainMarketId: bigint | null },
   attemptId?: string,
   rebuildCount = 0,
+  decisionBacking?: { traceId: bigint; minSharesOut: bigint; limitPriceBps: number; deadline: bigint; decisionHash: Buffer },
 ): Promise<SubmittedTrade> {
   if (market.onChainMarketId === null) {
     throw new AppError(409, 'MARKET_NOT_ON_CHAIN', 'Market has no on-chain id yet');
@@ -733,7 +777,20 @@ async function submitTradeTransaction(
   // attemptId and rebuildCount tag the submission for idempotency tracking
   // (#41/#42); feeRaw rides along so the trade.buy completion handler can
   // record the position's fees without re-reading the chain (#35).
-  const result = await agentBuy(
+  const ref = attemptId ? { kind: 'trade.buy', refId: attemptId } : undefined;
+  const result = decisionBacking
+    ? await (async () => {
+      const freshQuote = await quoteBuy(market.onChainMarketId!, outcome, collateralIn);
+      if (freshQuote < decisionBacking.minSharesOut || deadlinePassed(decisionBacking.deadline, Date.now() / 1000)) {
+        throw new TradeBoundError('TRACE_BOUND_STALE', 'Fresh quote no longer satisfies the trace-committed bound', {
+          freshQuote: freshQuote.toString(), minSharesOut: decisionBacking.minSharesOut.toString(), deadline: decisionBacking.deadline.toString(),
+        });
+      }
+      return agentBuyTraced({ market_id: market.onChainMarketId!, outcome, collateral_in: collateralIn,
+        min_shares_out: decisionBacking.minSharesOut, limit_price_bps: decisionBacking.limitPriceBps,
+        deadline: decisionBacking.deadline, trace_id: decisionBacking.traceId }, undefined, ref);
+    })()
+    : await agentBuy(
     async () => {
       const quoted = await quoteBuy(market.onChainMarketId!, outcome, collateralIn);
       // #225: the order was sized on reserves that may have moved. If a share
@@ -810,7 +867,7 @@ async function submitTradeTransaction(
       ...(attemptId ? { attemptId } : {}),
       ...(rebuildCount ? { rebuildCount } : {}),
     },
-    attemptId ? { kind: 'trade.buy', refId: attemptId } : undefined,
+    ref,
   );
   if (attemptId && result.txHash) {
     await markExecutionReportOutcome({

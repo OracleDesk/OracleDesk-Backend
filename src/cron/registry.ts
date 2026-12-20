@@ -325,19 +325,11 @@ const MAX_ERROR_CHARS = 500;
 /** Upsert into cron_runs; the streak increments atomically across instances. */
 export async function persistCronRun(job: string, outcome: CronOutcome, at: Date, error?: string): Promise<void> {
   if (outcome === 'success') {
-    await prisma.cronRunStatus.upsert({
-      where: { job },
-      create: { job, lastSuccessAt: at, failureStreak: 0 },
-      update: { lastSuccessAt: at, failureStreak: 0 },
-    });
+    await prisma.$executeRaw`INSERT INTO cron_run_status (job, "lastSuccessAt", "failureStreak", "updatedAt") VALUES (${job}, ${at}, 0, now()) ON CONFLICT (job) DO UPDATE SET "lastSuccessAt" = EXCLUDED."lastSuccessAt", "failureStreak" = 0, "updatedAt" = now()`;
     return;
   }
   const lastError = (error ?? 'error').slice(0, MAX_ERROR_CHARS);
-  await prisma.cronRunStatus.upsert({
-    where: { job },
-    create: { job, lastFailureAt: at, failureStreak: 1, lastError },
-    update: { lastFailureAt: at, failureStreak: { increment: 1 }, lastError },
-  });
+  await prisma.$executeRaw`INSERT INTO cron_run_status (job, "lastFailureAt", "failureStreak", "lastError", "updatedAt") VALUES (${job}, ${at}, 1, ${lastError}, now()) ON CONFLICT (job) DO UPDATE SET "lastFailureAt" = EXCLUDED."lastFailureAt", "failureStreak" = cron_run_status."failureStreak" + 1, "lastError" = EXCLUDED."lastError", "updatedAt" = now()`;
 }
 
 export function getCronStatus(): Record<string, { lastSuccess?: LegacyCronRun; lastFailure?: LegacyCronRun }> {

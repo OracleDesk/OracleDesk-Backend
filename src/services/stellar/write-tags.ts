@@ -8,7 +8,9 @@
 
 export type WriteTagMethod =
   | 'agent_buy'
+  | 'agent_buy_traced'
   | 'agent_sell'
+  | 'agent_sell_traced'
   | 'agent_create_market'
   | 'register_price_spec'
   | 'register_scaled_price_spec'
@@ -27,7 +29,9 @@ export type WriteTagMethod =
  */
 export const WRITE_OVERRIDE_TO_METHOD: Record<string, WriteTagMethod> = {
   agentBuy: 'agent_buy',
+  agentBuyTraced: 'agent_buy_traced',
   agentSell: 'agent_sell',
+  agentSellTraced: 'agent_sell_traced',
   agentCreateMarket: 'agent_create_market',
   registerPriceSpec: 'register_price_spec',
   registerScaledPriceSpec: 'register_scaled_price_spec',
@@ -71,7 +75,9 @@ export function tagsForWrite(
 
   switch (method) {
     case 'agent_buy':
-    case 'agent_sell': {
+    case 'agent_buy_traced':
+    case 'agent_sell':
+    case 'agent_sell_traced': {
       if (marketId) tags.push(`market:${marketId}`);
       tags.push('treasury:capital');
       break;
