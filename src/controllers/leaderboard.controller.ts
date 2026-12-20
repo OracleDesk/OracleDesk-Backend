@@ -7,9 +7,21 @@ import { CONTRACTS } from '../config/contracts';
 import { getRedis } from '../lib/redis';
 import { toBig } from '../services/wallet-pnl.service';
 
+const MARKET_CATEGORIES = [
+  'FED',
+  'ECB',
+  'ELECTION',
+  'GEOPOLITICAL',
+  'CRYPTO',
+  'MACRO',
+  'SPORTS',
+  'ENTERTAINMENT',
+  'POLITICS',
+] as const;
+
 const leaderboardQuerySchema = z.object({
   window: z.enum(['7d', '30d', 'all']).default('all'),
-  category: z.string().optional(),
+  category: z.enum(['all', ...MARKET_CATEGORIES]).default('all'),
   metric: z.enum(['pnl', 'volume', 'roi']).default('pnl'),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
@@ -51,7 +63,7 @@ export async function getLeaderboard(req: Request, res: Response): Promise<void>
   const { window, category, metric, page, limit, includeIncomplete } = parsed.data;
 
   // Try Redis cache
-  const cacheKey = `leaderboard:${window}:${category || 'all'}:${metric}:${page}:${limit}:${includeIncomplete}`;
+  const cacheKey = `leaderboard:${window}:${category}:${metric}:${page}:${limit}:${includeIncomplete}`;
   try {
     const redis = getRedis();
     const cached = await redis.get(cacheKey);
@@ -66,7 +78,7 @@ export async function getLeaderboard(req: Request, res: Response): Promise<void>
 
   let entries: LeaderboardEntry[] = [];
 
-  if (window === 'all') {
+  if (window === 'all' && category === 'all') {
     // Compute from wallet_positions
     const positions = await prisma.walletPosition.findMany({
       where: {
@@ -118,8 +130,8 @@ export async function getLeaderboard(req: Request, res: Response): Promise<void>
       const pnl = stats.realized + stats.unrealized;
       const volume = stats.bought + stats.sold;
       const roiBps = stats.bought > 0n ? Number((pnl * 10_000n) / stats.bought) : 0;
-      const winRate =
-        stats.trades > 0 ? parseFloat((stats.wins / stats.trades).toFixed(4)) : 0;
+      const settled = stats.wins + stats.losses;
+      const winRate = settled > 0 ? parseFloat((stats.wins / settled).toFixed(4)) : 0;
 
       return {
         rank: 0,
@@ -135,14 +147,14 @@ export async function getLeaderboard(req: Request, res: Response): Promise<void>
       };
     });
   } else {
-    // 7d or 30d window: query wallet_stats_daily
+    // 7d / 30d windows, or all-time filtered by category: query wallet_stats_daily
     const days = window === '7d' ? 7 : 30;
-    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+    const since = window === 'all' ? null : new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
     const statsRows = await prisma.walletStatsDaily.findMany({
       where: {
-        day: { gte: since },
-        ...(category ? { category } : {}),
+        ...(since ? { day: { gte: since } } : {}),
+        ...(category !== 'all' ? { category } : {}),
       },
     });
 
@@ -179,8 +191,8 @@ export async function getLeaderboard(req: Request, res: Response): Promise<void>
       const pnl = stats.realized;
       const roiBps =
         stats.volume > 0n ? Number((pnl * 10_000n) / stats.volume) : 0;
-      const winRate =
-        stats.trades > 0 ? parseFloat((stats.wins / stats.trades).toFixed(4)) : 0;
+      const settled = stats.wins + stats.losses;
+      const winRate = settled > 0 ? parseFloat((stats.wins / settled).toFixed(4)) : 0;
 
       return {
         rank: 0,
@@ -198,19 +210,20 @@ export async function getLeaderboard(req: Request, res: Response): Promise<void>
   }
 
   // Sort by requested metric
+  // Ties fall back to the wallet address so pages stay stable between requests.
   entries.sort((a, b) => {
+    let order = 0;
     if (metric === 'pnl') {
       const diff = BigInt(b.pnlRaw) - BigInt(a.pnlRaw);
-      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
-    }
-    if (metric === 'volume') {
+      order = diff > 0n ? 1 : diff < 0n ? -1 : 0;
+    } else if (metric === 'volume') {
       const diff = BigInt(b.volumeRaw) - BigInt(a.volumeRaw);
-      return diff > 0n ? 1 : diff < 0n ? -1 : 0;
+      order = diff > 0n ? 1 : diff < 0n ? -1 : 0;
+    } else if (metric === 'roi') {
+      order = b.roiBps - a.roiBps;
     }
-    if (metric === 'roi') {
-      return b.roiBps - a.roiBps;
-    }
-    return 0;
+    if (order !== 0) return order;
+    return a.wallet < b.wallet ? -1 : a.wallet > b.wallet ? 1 : 0;
   });
 
   const total = entries.length;
@@ -271,13 +284,14 @@ export async function getWalletStats(req: Request, res: Response): Promise<void>
       where: {
         contractName: 'marketCore',
         eventName: 'Trade',
+        params: { path: ['trader'], equals: address },
       },
       orderBy: { ledger: 'desc' },
-      take: 200,
+      take: 50,
     }),
   ]);
 
-  // Filter last 50 trades where trader is this address
+  // The query already filters on trader; the check below is a safeguard.
   const recentTrades = recentEvents
     .filter((e) => (e.params as any)?.trader === address)
     .slice(0, 50)
