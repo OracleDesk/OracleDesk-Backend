@@ -25,15 +25,18 @@ import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { writeAgentLog } from '../lib/agent-log';
 import {
+  MAX_THRESHOLD_DECIMALS,
+  toScaledPriceConfig,
   validateResolutionSpec,
   type PriceDirectionName,
   type ResolutionSpecJson,
 } from '../lib/resolution-spec';
-import { registerPriceSpec, resolvePrice, resolverState, type WriteResult } from './chain.service';
+import { registerPriceSpec, registerScaledPriceSpec, resolvePrice, resolverState, type WriteResult } from './chain.service';
 import { ChainError, ChainPendingError } from './stellar/errors';
 import { agentSigner, rpcServer } from './stellar/clients';
 import { registerHandler, type ChainTransactionRow, type CompletionOutcome } from './stellar/outbox';
 import { AlertService } from './alerts.service';
+import { supports } from './stellar/capabilities';
 import type { PriceConfig } from '../generated/resolver';
 
 export type OracleAsset = ReflectorFeedAsset;
@@ -138,6 +141,19 @@ export function buildPriceSpec(
     direction: proposal.direction,
     maxStaleness: feed.maxStaleness,
   };
+  validateResolutionSpec(spec);
+  return spec;
+}
+
+export function buildScaledPriceSpec(
+  proposal: Pick<PriceProposal, 'threshold' | 'direction'>,
+  feed: ReflectorFeed,
+): Extract<ResolutionSpecJson, { kind: 'price_scaled' }> {
+  const precision = (proposal.threshold.split('.')[1] ?? '').length;
+  if (precision > MAX_THRESHOLD_DECIMALS) throw new Error('threshold exceeds resolver precision');
+  const spec = { kind: 'price_scaled' as const, reflector: feed.reflector, asset: feed.asset,
+    threshold: toFixedPoint(proposal.threshold, precision).toString(), thresholdDecimals: precision,
+    direction: proposal.direction, maxStaleness: feed.maxStaleness };
   validateResolutionSpec(spec);
   return spec;
 }
@@ -418,17 +434,21 @@ export async function planPriceMarket(
   if (!check.ok) return fallback(check.reason ?? 'FEED_UNUSABLE');
 
   let decimals: number;
-  let spec: Extract<ResolutionSpecJson, { kind: 'price' }>;
+  let spec: Extract<ResolutionSpecJson, { kind: 'price' | 'price_scaled' }>;
   try {
     decimals = await reader.decimals(feed.reflector);
-    spec = buildPriceSpec(proposal, feed, decimals);
+    const useScaled = config.PRICE_SPEC_SCHEME === 'scaled' && supports('resolver', 'register_scaled_price_spec');
+    spec = useScaled ? buildScaledPriceSpec(proposal, feed) : buildPriceSpec(proposal, feed, decimals);
   } catch {
     return fallback('THRESHOLD_PRECISION');
   }
 
   const spot = await reader.lastPrice(feed.reflector, feed.asset);
   if (spot) {
-    const rejection = checkThresholdAgainstSpot(BigInt(spec.threshold), spot.price, proposal.direction, config.PRICE_THRESHOLD_BAND_BPS);
+    const commonDecimals = spec.kind === 'price_scaled' ? Math.max(decimals, spec.thresholdDecimals) : decimals;
+    const thresholdScaled = BigInt(spec.threshold) * 10n ** BigInt(commonDecimals - (spec.kind === 'price_scaled' ? spec.thresholdDecimals : decimals));
+    const spotScaled = spot.price * 10n ** BigInt(commonDecimals - decimals);
+    const rejection = checkThresholdAgainstSpot(thresholdScaled, spotScaled, proposal.direction, config.PRICE_THRESHOLD_BAND_BPS);
     if (rejection) return fallback(rejection);
   }
 
@@ -450,7 +470,7 @@ export async function planPriceMarket(
       closeTimeSecs: proposal.close_timestamp,
     }),
     resolution: {
-      kind: 'price',
+      kind: spec.kind,
       asset: proposal.asset.toUpperCase(),
       thresholdHuman: proposal.threshold,
       thresholdRaw: spec.threshold,
@@ -472,11 +492,11 @@ export async function planPriceMarket(
  */
 export async function revealPriceSpec(
   onChainMarketId: bigint,
-  spec: Extract<ResolutionSpecJson, { kind: 'price' }>,
-  deps: { register?: typeof registerPriceSpec; marketId?: string } = {},
+  spec: Extract<ResolutionSpecJson, { kind: 'price' | 'price_scaled' }>,
+  deps: { register?: typeof registerPriceSpec | typeof registerScaledPriceSpec; marketId?: string } = {},
 ): Promise<WriteResult<void>> {
   validateResolutionSpec(spec, { forReveal: true });
-  const call = deps.register ?? registerPriceSpec;
+  const call = deps.register ?? (spec.kind === 'price_scaled' ? registerScaledPriceSpec : registerPriceSpec);
   const ref = deps.marketId ? { kind: 'resolver.price_spec', refId: deps.marketId } : { kind: 'resolver.price_spec' };
 
   if (deps.marketId) {
@@ -487,7 +507,9 @@ export async function revealPriceSpec(
   }
 
   try {
-    const res = await call(onChainMarketId, toPriceConfig(spec), undefined, ref);
+    const res = spec.kind === 'price_scaled'
+      ? await (call as typeof registerScaledPriceSpec)(onChainMarketId, toScaledPriceConfig(spec), undefined, ref)
+      : await (call as typeof registerPriceSpec)(onChainMarketId, toPriceConfig(spec), undefined, ref);
     if (deps.marketId && res.mode === 'live') {
       await upsertStep(deps.marketId, 'PRICE_SPEC', {
         status: 'LANDED',
@@ -990,5 +1012,13 @@ function makeSimpleResolverHandler(step: string, externalCheck: (tag: string) =>
 registerHandler('resolver.price_spec', handleResolverPriceSpecOutcome);
 registerHandler('resolver.resolve_price', handleResolverResolvePriceOutcome);
 registerHandler('resolver.signer_spec', makeSimpleResolverHandler('SIGNER_SPEC', (t) => t !== 'Unconfigured'));
-registerHandler('resolver.attest', makeSimpleResolverHandler('ATTEST', (t) => t === 'Finalized'));
+registerHandler('resolver.attest', async (row, outcome) => {
+  if (row.refId) {
+    await prisma.resolutionVote.updateMany({ where: { id: row.refId }, data: { status: outcome.status === 'SUCCESS' ? 'CONFIRMED' : 'FAILED', outboxId: row.id } });
+  }
+  const args = (row.args ?? {}) as { market_id?: string | number | bigint };
+  if (args.market_id === undefined) return;
+  const market = await prisma.market.findUnique({ where: { onChainMarketId: BigInt(args.market_id) }, select: { id: true } });
+  if (market) await makeSimpleResolverHandler('ATTEST', (t) => t === 'Finalized')({ ...row, refId: market.id }, outcome);
+});
 registerHandler('resolver.finalize_signers', makeSimpleResolverHandler('FINALIZE_SIGNERS', (t) => t === 'Finalized'));

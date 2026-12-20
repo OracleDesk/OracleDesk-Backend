@@ -34,6 +34,7 @@ export interface Evaluator {
 
 const PAUSE_SEVERITY: Record<PauseSource, AlertLevel> = {
   failure_breaker: 'CRITICAL',
+  resolution_auto: 'WARN',
   drawdown: 'CRITICAL',
   chain_paused: 'WARN',
   operator: 'INFO',

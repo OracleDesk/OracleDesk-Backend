@@ -14,7 +14,7 @@ import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { toContractCategory, toContractCategoryValue } from '../lib/categories';
 import { usdcFromNumber } from '../lib/amounts';
-import { resolutionHash, type ResolutionSpecJson } from '../lib/resolution-spec';
+import { commitmentHash, type CommitmentScheme, type ResolutionSpecJson } from '../lib/resolution-spec';
 import { canonicalBytes, sha256Hex } from '../utils/hash.util';
 import { writeAgentLog } from '../lib/agent-log';
 import {
@@ -109,13 +109,14 @@ export function defaultResolutionSpec(): ResolutionSpecJson {
 export function questionDocument(market: Market, resolutionHashHex: string, spec?: ResolutionSpecJson) {
   const details = market.resolutionDetails as QuestionResolutionBlock | null | undefined;
   const priceResolution =
-    spec && spec.kind === 'price'
+    spec && (spec.kind === 'price' || spec.kind === 'price_scaled')
       ? {
-          kind: 'price' as const,
+          kind: spec.kind,
           reflector: spec.reflector,
           asset: spec.asset.kind === 'stellar' ? spec.asset.address : spec.asset.symbol,
           assetKind: spec.asset.kind,
           threshold: spec.threshold,
+          ...(spec.kind === 'price_scaled' ? { thresholdDecimals: spec.thresholdDecimals } : {}),
           direction: spec.direction,
           maxStaleness: spec.maxStaleness,
         }
@@ -253,6 +254,8 @@ export interface PreparedMarketCommitment {
   seedRaw: bigint;
   initialYesBps: number;
   reusedPin: boolean;
+  doc: ReturnType<typeof questionDocument>;
+  docName: string;
 }
 
 /**
@@ -281,8 +284,10 @@ export interface MarketCommitment {
 export async function prepareMarketCommitment(
   market: Market,
   spec: ResolutionSpecJson = defaultResolutionSpec(),
-): Promise<MarketCommitment> {
-  const resolutionHashBytes = resolutionHash(spec);
+  plan?: SeedPlan,
+): Promise<PreparedMarketCommitment> {
+  const scheme: CommitmentScheme = spec.kind === 'price_scaled' ? 'scaled' : spec.kind === 'price_twap' ? 'twap' : 'legacy';
+  const resolutionHashBytes = commitmentHash({ scheme, rule: spec });
   const resolutionHashHex = resolutionHashBytes.toString('hex');
 
   // Spec must not change between attempts because discovery matches on it (#217)
@@ -298,61 +303,57 @@ export async function prepareMarketCommitment(
   if (market.questionHash && market.questionHash !== prepared.hash) {
     throw new AppError(409, 'QUESTION_HASH_MISMATCH', 'Re-pinned question document produced a hash different from stored questionHash');
   }
-  return { spec, resolutionHashBytes, resolutionHashHex, doc, docName, questionHash: prepared.hash, questionCid: prepared.cid };
-}
+  let finalQuestionHash = market.questionHash ?? prepared.hash;
+  let finalMetaUri = market.metaUri ?? `ipfs://${prepared.cid}`;
+  const requestedSeedRaw = usdcFromNumber(market.minimumLiquidity);
+  let finalSeedRaw = market.seedAmountRaw !== null && market.seedAmountRaw !== undefined
+    ? BigInt(market.seedAmountRaw)
+    : plan?.seedRaw ?? (requestedSeedRaw < MIN_SEED_RAW ? MIN_SEED_RAW : requestedSeedRaw);
+  const finalInitialYesBps = plan?.initialYesBps ?? initialYesBps(market.initialYesProb);
+  const hadPersistedPin = market.questionHash !== null && market.questionHash !== undefined &&
+    market.metaUri !== null && market.metaUri !== undefined;
 
-export async function submitMarketCreation(
-  market: Market,
-  prep?: MarketCommitment,
-  plan?: SeedPlan,
-): Promise<WriteResult<bigint>> {
-  const commitment = prep ?? (await prepareMarketCommitment(market));
-  const { spec, resolutionHashBytes, resolutionHashHex, doc, docName } = commitment;
-  const pinned = { hash: commitment.questionHash, cid: commitment.questionCid };
+  if (!hadPersistedPin) {
+    const updated = await prisma.market.updateMany({
+      where: { id: market.id, questionHash: null },
+      data: {
+        resolutionSpec: spec as object,
+        resolutionHash: resolutionHashHex,
+        resolutionScheme: spec.kind === 'price_scaled' ? 'SCALED' : spec.kind === 'price_twap' ? 'TWAP' : 'LEGACY',
+        questionHash: prepared.hash,
+        metaUri: `ipfs://${prepared.cid}`,
+        seedAmountRaw: finalSeedRaw.toString(),
+      },
+    });
 
-  let finalQuestionHash = pinned.hash;
-  let finalMetaUri = `ipfs://${pinned.cid}`;
-  let finalCid = pinned.cid;
-  let finalSeedRaw = seedRaw;
-
-  const updated = await prisma.market.updateMany({
-    where: { id: market.id, questionHash: null },
-    data: {
-      resolutionSpec: spec as object,
-      resolutionHash: resolutionHashHex,
-      questionHash: pinned.hash,
-      metaUri: `ipfs://${pinned.cid}`,
-      seedAmountRaw: seedRaw.toString(),
-    },
-  });
-
-  if (updated.count === 0) {
-    // Another worker persisted first: re-read the row
-    const fresh = await prisma.market.findUnique({ where: { id: market.id } });
-    if (!fresh) {
-      throw new AppError(404, 'MARKET_NOT_FOUND', 'Market not found');
-    }
-    if (fresh.questionHash && fresh.questionHash.toLowerCase() !== pinned.hash.toLowerCase()) {
-      throw new AppError(409, 'QUESTION_HASH_MISMATCH', 'Re-pinned question document produced a hash different from stored questionHash');
-    }
-    finalQuestionHash = fresh.questionHash ?? pinned.hash;
-    finalMetaUri = fresh.metaUri ?? `ipfs://${pinned.cid}`;
-    finalCid = finalMetaUri.startsWith('ipfs://') ? finalMetaUri.slice(7) : pinned.cid;
-    if (fresh.seedAmountRaw != null) {
-      finalSeedRaw = BigInt(fresh.seedAmountRaw);
+    if (updated.count === 0) {
+      const fresh = await prisma.market.findUnique({ where: { id: market.id } });
+      if (!fresh) throw new AppError(404, 'MARKET_NOT_FOUND', 'Market not found');
+      if (fresh.questionHash && fresh.questionHash.toLowerCase() !== prepared.hash.toLowerCase()) {
+        throw new AppError(409, 'QUESTION_HASH_MISMATCH', 'Concurrent market preparation persisted a different questionHash');
+      }
+      if (fresh.resolutionHash && fresh.resolutionHash.toLowerCase() !== resolutionHashHex.toLowerCase()) {
+        throw new AppError(409, 'RESOLUTION_HASH_MISMATCH', 'Concurrent market preparation persisted a different resolutionHash');
+      }
+      finalQuestionHash = fresh.questionHash ?? prepared.hash;
+      finalMetaUri = fresh.metaUri ?? `ipfs://${prepared.cid}`;
+      if (fresh.seedAmountRaw !== null) finalSeedRaw = BigInt(fresh.seedAmountRaw);
     }
   }
 
+  const finalQuestionCid = finalMetaUri.startsWith('ipfs://') ? finalMetaUri.slice(7) : prepared.cid;
   return {
     spec,
     resolutionHashBytes,
     resolutionHashHex,
     questionHash: finalQuestionHash,
-    questionCid: finalCid,
+    questionCid: finalQuestionCid,
     metaUri: finalMetaUri,
     seedRaw: finalSeedRaw,
-    initialYesBps,
-    reusedPin: false,
+    initialYesBps: finalInitialYesBps,
+    reusedPin: hadPersistedPin,
+    doc,
+    docName,
   };
 }
 
@@ -364,6 +365,7 @@ export async function submitMarketCreation(
   market: Market,
   prep: PreparedMarketCommitment,
 ): Promise<WriteResult<bigint>> {
+  const { spec, resolutionHashBytes, resolutionHashHex, doc, docName } = prep;
   // ── Dry-run path: claim and discover, but never move attempt past CLAIMED (#41) ──
   if (config.CHAIN_EXECUTION_MODE === 'dry-run') {
     const { acquired } = await claimCreation(market.id);
@@ -422,14 +424,13 @@ export async function submitMarketCreation(
     };
   }
 
-  const requested = usdcFromNumber(market.minimumLiquidity);
-  const seed = plan ? plan.seedRaw : requested < MIN_SEED_RAW ? MIN_SEED_RAW : requested;
-  const openBps = plan ? plan.initialYesBps : initialYesBps(market.initialYesProb);
-
   // Pin once per live creation attempt, only after the claim and discovery
   // established that this process is going to submit (#328). A pin already in
   // the ledger (a retry of the same bytes) is not sent to the provider again.
   const remote = await pinJson(doc, docName, { owner: { kind: 'MARKET_QUESTION', id: market.id } });
+  if (remote.hash.toLowerCase() !== prep.questionHash.toLowerCase()) {
+    throw new AppError(409, 'QUESTION_HASH_MISMATCH', 'Pinned question bytes do not match the prepared questionHash');
+  }
   const questionHash = remote.hash;
   const metaUri = `ipfs://${remote.cid}`;
 
@@ -438,9 +439,10 @@ export async function submitMarketCreation(
     data: {
       resolutionSpec: spec as object,
       resolutionHash: resolutionHashHex,
+      resolutionScheme: spec.kind === 'price_scaled' ? 'SCALED' : spec.kind === 'price_twap' ? 'TWAP' : 'LEGACY',
       questionHash,
       metaUri,
-      seedAmountRaw: seed.toString(),
+      seedAmountRaw: prep.seedRaw.toString(),
     },
   });
 
@@ -467,7 +469,7 @@ export async function submitMarketCreation(
   try {
     result = await agentCreateMarket(
       {
-        question_hash: Buffer.from(pinned.hash, 'hex'),
+        question_hash: Buffer.from(prep.questionHash, 'hex'),
         resolution_hash: resolutionHashBytes,
         meta_uri: metaUri,
         category: toContractCategoryValue(market.category),
@@ -548,10 +550,9 @@ export async function submitMarketCreation(
     // #90: a price market is unusable until its spec is revealed. Reveal right
     // after creation; on failure the periodic reveal pass retries, so the market
     // simply stays Unconfigured until then.
-    if (prep.spec.kind === 'price') {
+    if (prep.spec.kind === 'price' || prep.spec.kind === 'price_scaled') {
       try {
-        await revealPriceSpec(result.value, prep.spec);
-        await revealPriceSpec(result.value, spec, { marketId: market.id });
+        await revealPriceSpec(result.value, prep.spec, { marketId: market.id });
         logger.info({ marketId: market.id, onChainMarketId: result.value.toString() }, 'Price spec revealed');
       } catch (err) {
         await writeAgentLog({

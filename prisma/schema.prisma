@@ -22,6 +22,13 @@ enum MarketStatus {
   CANCELLED
 }
 
+enum ResolutionScheme {
+  LEGACY
+  V2
+  SCALED
+  TWAP
+}
+
 enum MarketCategory {
   FED
   ECB
@@ -675,7 +682,7 @@ model AgentControl {
   scope       AgentControlScope @id
   paused      Boolean           @default(false)
   reason      String?
-  /// operator | drawdown | chain_paused | failure_breaker
+  /// operator | drawdown | chain_paused | failure_breaker | resolution_auto
   source      String?
   pausedUntil DateTime?
   /// Wallet address or 'system'.
@@ -1172,6 +1179,7 @@ model ChainEvent {
   @@index([ledger])
   @@index([txHash])
   @@index([published, ledger])
+  /// Expression indexes for trace existence checks are created in migration 20261220110000_trace_event_lookup.
   @@map("chain_events")
 }
 
@@ -1507,6 +1515,29 @@ model TracePublication {
   @@index([status, nextAttemptAt])
   @@index([status, failedAt])
   @@map("trace_publications")
+}
+
+/// Durable pre-trade registry commitment (#538). Salt is secret until reveal.
+model TraceCommit {
+  id             String   @id @default(uuid())
+  traceId        String?  @unique
+  commitId       BigInt?  @unique
+  traceHash      String?  @db.Char(64)
+  commitment     String   @db.Char(64)
+  salt           Bytes?
+  saltKid        String?
+  revealDeadline BigInt?
+  status         String
+  revealTraceId  BigInt?
+  missedAt       DateTime?
+  outboxId       String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  trace ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: Cascade)
+
+  @@index([status, revealDeadline])
+  @@map("trace_commits")
 }
 
 /// Idempotency-Key records for state-changing endpoints (#123). One row per
@@ -1967,6 +1998,40 @@ model DisputeReview {
   @@index([verdict])
   @@index([onChainMarketId])
   @@map("dispute_reviews")
+}
+
+/// Durable single-vote journal for automatic signer approval (#533).
+model ResolutionVote {
+  id              String   @id @default(uuid())
+  onChainMarketId BigInt
+  signer          String
+  outcome         String
+  status          String   // INTENT | SENT | CONFIRMED | FAILED
+  confidence      Float
+  evidenceHash    String
+  evidence        Json?
+  evidenceCid     String?
+  outboxId        String?
+  decidedAtLedger Int
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([onChainMarketId, signer])
+  @@map("resolution_votes")
+}
+
+model ResolutionApprovalDecision {
+  id              String   @id @default(uuid())
+  onChainMarketId BigInt
+  action          String
+  reason          String?
+  decision        Json
+  inputsHash      String
+  ledger          Int
+  createdAt       DateTime @default(now())
+
+  @@index([onChainMarketId, createdAt])
+  @@map("resolution_approval_decisions")
 }
 
 /// One alert sent (or attempted) for a subject, deduplicated by `dedupeKey`.

@@ -17,7 +17,7 @@ import { config } from '../config';
 import { prisma as defaultPrisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import {
-  resolutionHash,
+  marketCommitmentHash,
   validateResolutionSpec,
   type PriceDirectionName,
   type ResolutionSpecJson,
@@ -33,7 +33,8 @@ export type VerifyVerdict =
   | 'OUTCOME_MISMATCH'
   | 'PRICE_MISMATCH'
   | 'OUTLIER'
-  | 'UNVERIFIABLE';
+  | 'UNVERIFIABLE'
+  | 'INCOMPLETE_EVENTS';
 
 export interface VerifyResult {
   marketId: string;
@@ -50,7 +51,7 @@ export interface VerifyDeps {
   outlierBps?: number;
 }
 
-type PriceSpec = Extract<ResolutionSpecJson, { kind: 'price' }>;
+type PriceSpec = Extract<ResolutionSpecJson, { kind: 'price' | 'price_scaled' }>;
 
 function dbModels(db: typeof defaultPrisma) {
   return db as unknown as {
@@ -100,6 +101,21 @@ export function bpsDistance(a: bigint, b: bigint, denom: bigint): number | null 
   return Number((absBigInt(a - b) * 10_000n) / absDenom);
 }
 
+export function scalePriceComparison(
+  price: bigint,
+  priceDecimals: number,
+  threshold: bigint,
+  thresholdDecimals: number,
+): { price: bigint; threshold: bigint; priceScale: bigint } {
+  const commonDecimals = Math.max(priceDecimals, thresholdDecimals);
+  const priceScale = 10n ** BigInt(commonDecimals - priceDecimals);
+  return {
+    price: price * priceScale,
+    threshold: threshold * 10n ** BigInt(commonDecimals - thresholdDecimals),
+    priceScale,
+  };
+}
+
 function parseEventOutcome(raw: unknown): 'Yes' | 'No' | null {
   const tag = raw && typeof raw === 'object' && 'tag' in raw ? (raw as { tag: unknown }).tag : raw;
   if (tag === 'Yes' || tag === 'YES') return 'Yes';
@@ -126,9 +142,6 @@ export async function verifyPriceResolution(
   }
   const params = (event.params ?? {}) as Record<string, unknown>;
   const onChainMarketId = BigInt(String(params.market_id));
-  const eventPrice = BigInt(String(params.price));
-  const eventPriceTs = BigInt(String(params.price_timestamp));
-  const eventOutcome = parseEventOutcome(params.outcome);
 
   const market = await models.market.findUnique({
     where: { onChainMarketId },
@@ -138,10 +151,42 @@ export async function verifyPriceResolution(
       expiryTimestamp: true,
       resolutionHash: true,
       resolutionSpec: true,
+      resolutionScheme: true,
     },
   });
   if (!market) {
     throw new Error(`Market for on-chain id ${onChainMarketId.toString()} not found`);
+  }
+  let eventPrice: bigint;
+  let eventPriceTs: bigint;
+  let eventOutcome: 'Yes' | 'No' | null;
+  let scaledEvent: Record<string, unknown> | null = null;
+  if (market.resolutionScheme === 'SCALED') {
+    const scaled = await models.chainEvent.findFirst({
+      where: { txHash: event.txHash, contractName: 'resolver', eventName: 'PriceResolutionScaled' },
+    });
+    if (!scaled) {
+      await models.priceResolutionCheck.upsert({
+        where: { marketId: market.id },
+        create: { marketId: market.id, eventId, verdict: 'INCOMPLETE_EVENTS', detail: { reason: 'MISSING_PRICE_RESOLUTION_SCALED' } },
+        update: { eventId, verdict: 'INCOMPLETE_EVENTS', detail: { reason: 'MISSING_PRICE_RESOLUTION_SCALED' }, checkedAt: new Date() },
+      });
+      return {
+        marketId: market.id,
+        onChainMarketId: onChainMarketId.toString(),
+        eventId,
+        verdict: 'INCOMPLETE_EVENTS',
+        detail: { reason: 'MISSING_PRICE_RESOLUTION_SCALED', txHash: event.txHash },
+      };
+    }
+    scaledEvent = (scaled.params ?? {}) as Record<string, unknown>;
+    eventPrice = BigInt(String(scaledEvent.raw_price));
+    eventPriceTs = BigInt(String(scaledEvent.lookup_timestamp));
+    eventOutcome = parseEventOutcome(scaledEvent.outcome ?? params.outcome);
+  } else {
+    eventPrice = BigInt(String(params.price));
+    eventPriceTs = BigInt(String(params.price_timestamp));
+    eventOutcome = parseEventOutcome(params.outcome);
   }
 
   const persistAndAlert = async (
@@ -194,7 +239,7 @@ export async function verifyPriceResolution(
 
   // 1. Validate committed spec against Market.resolutionHash
   const rawSpec = market.resolutionSpec as ResolutionSpecJson | null;
-  if (!rawSpec || rawSpec.kind !== 'price' || !market.resolutionHash) {
+  if (!rawSpec || (rawSpec.kind !== 'price' && rawSpec.kind !== 'price_scaled') || !market.resolutionHash) {
     return persistAndAlert('OUTCOME_MISMATCH', {
       reason: 'SPEC_MISSING_OR_NOT_PRICE',
       eventPrice: eventPrice.toString(),
@@ -205,7 +250,7 @@ export async function verifyPriceResolution(
   const spec: PriceSpec = rawSpec;
   try {
     validateResolutionSpec(spec);
-    const computedHash = resolutionHash(spec).toString('hex').toLowerCase();
+    const computedHash = marketCommitmentHash(market).toString('hex').toLowerCase();
     if (computedHash !== market.resolutionHash.toLowerCase()) {
       return persistAndAlert('OUTCOME_MISMATCH', {
         reason: 'SPEC_HASH_MISMATCH',
@@ -221,9 +266,35 @@ export async function verifyPriceResolution(
   }
 
   // 2. Recompute expected outcome from committed spec + event price
-  const threshold = BigInt(spec.threshold);
-  const recomputed = expectedOutcome(eventPrice, threshold, spec.direction);
-  const distanceToThresholdBps = bpsDistance(eventPrice, threshold, threshold !== 0n ? threshold : 1n);
+  let threshold = BigInt(spec.threshold);
+  let comparablePrice = eventPrice;
+  let priceScale = 1n;
+  if (spec.kind === 'price_scaled') {
+    const feedDecimals = Number(scaledEvent?.feed_decimals);
+    if (!Number.isInteger(feedDecimals) || feedDecimals < 0 || feedDecimals > 38) {
+      return persistAndAlert('OUTCOME_MISMATCH', { reason: 'INVALID_FEED_DECIMALS', feedDecimals });
+    }
+    let freshDecimals: number;
+    try {
+      freshDecimals = await reader.decimals(spec.reflector, { fresh: true });
+    } catch (err) {
+      logger.warn({ marketId: market.id, eventId, err: err instanceof Error ? err.message : String(err) }, 'price verifier: current feed decimals unavailable');
+      return persistAndAlert('UNVERIFIABLE', { reason: 'CURRENT_FEED_DECIMALS_UNAVAILABLE', eventFeedDecimals: feedDecimals });
+    }
+    if (freshDecimals !== feedDecimals) {
+      return persistAndAlert('PRICE_MISMATCH', { reason: 'FEED_DECIMALS_CHANGED', eventFeedDecimals: feedDecimals, currentFeedDecimals: freshDecimals });
+    }
+    const scaled = scalePriceComparison(eventPrice, feedDecimals, threshold, spec.thresholdDecimals);
+    priceScale = scaled.priceScale;
+    comparablePrice = scaled.price;
+    threshold = scaled.threshold;
+    const emittedThreshold = BigInt(String(scaledEvent?.threshold_scaled));
+    if (emittedThreshold !== threshold) {
+      return persistAndAlert('OUTCOME_MISMATCH', { reason: 'THRESHOLD_SCALE_MISMATCH', expectedThreshold: threshold.toString(), emittedThreshold: emittedThreshold.toString() });
+    }
+  }
+  const recomputed = expectedOutcome(comparablePrice, threshold, spec.direction);
+  const distanceToThresholdBps = bpsDistance(comparablePrice, threshold, threshold !== 0n ? threshold : 1n);
 
   if (eventOutcome === null || recomputed !== eventOutcome) {
     return persistAndAlert('OUTCOME_MISMATCH', {
@@ -280,6 +351,13 @@ export async function verifyPriceResolution(
 
   // 4. Compare snapshot close record against event price & timestamp
   const closeRecord = records[0];
+  if (closeRecord.price === null || closeRecord.timestamp === null) {
+    return persistAndAlert('UNVERIFIABLE', {
+      reason: 'CLOSE_SNAPSHOT_RECORD_INCOMPLETE',
+      eventPrice: eventPrice.toString(),
+      eventPriceTimestamp: eventPriceTs.toString(),
+    });
+  }
   const snapPrice = BigInt(closeRecord.price);
   const snapTs = BigInt(closeRecord.timestamp);
   if (snapPrice !== eventPrice || snapTs !== eventPriceTs) {
@@ -305,7 +383,7 @@ export async function verifyPriceResolution(
   if (neighbourPrices.length > 0) {
     medianPrice = medianBigInt(neighbourPrices);
     deviationFromMedianBps = bpsDistance(eventPrice, medianPrice, medianPrice);
-    const medianOutcome = expectedOutcome(medianPrice, threshold, spec.direction);
+    const medianOutcome = expectedOutcome(medianPrice * priceScale, threshold, spec.direction);
     const flippedOutcome = medianOutcome !== eventOutcome;
     if (
       deviationFromMedianBps !== null &&
@@ -364,14 +442,17 @@ export async function sweepUnverifiedPriceResolutions(deps: VerifyDeps = {}): Pr
   const db = deps.prisma ?? defaultPrisma;
   const models = dbModels(db);
 
-  const existingChecks = await models.priceResolutionCheck.findMany({ select: { marketId: true } });
+  const existingChecks = await models.priceResolutionCheck.findMany({ where: { verdict: { not: 'INCOMPLETE_EVENTS' } }, select: { marketId: true } });
   const checkedIds = new Set(existingChecks.map((c) => c.marketId));
 
   const resolvedPriceMarkets = await db.market.findMany({
     where: {
       status: 'RESOLVED',
       onChainMarketId: { not: null },
-      resolutionSpec: { path: ['kind'], equals: 'price' },
+      OR: [
+        { resolutionSpec: { path: ['kind'], equals: 'price' } },
+        { resolutionSpec: { path: ['kind'], equals: 'price_scaled' } },
+      ],
     },
     select: { id: true, onChainMarketId: true },
     take: 100,
@@ -383,7 +464,7 @@ export async function sweepUnverifiedPriceResolutions(deps: VerifyDeps = {}): Pr
     const ev = await db.chainEvent.findFirst({
       where: {
         contractName: 'resolver',
-        eventName: 'PriceResolution',
+        eventName: { in: ['PriceResolutionV2', 'PriceResolution'] },
         params: { path: ['market_id'], equals: m.onChainMarketId!.toString() },
       },
       orderBy: { ledger: 'desc' },

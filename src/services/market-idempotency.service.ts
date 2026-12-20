@@ -9,6 +9,7 @@ import { getOnChainMarket, marketCount } from './chain.service';
 import type { Market as OnChainMarket } from '../generated/market-core';
 import { readContractEvents } from './stellar/tx-inspect';
 import { AppError } from '../lib/app-error';
+import { seedReserves } from '../generated/fpmm';
 
 export interface MarketCreationAttemptRow {
   id: string;
@@ -243,9 +244,10 @@ export async function linkLandedMarket(
   marketId: string,
   onChainMarketId: bigint,
   txHash?: string | null,
+  tx?: Prisma.TransactionClient,
 ): Promise<boolean> {
   try {
-    await prisma.$transaction(async (tx) => {
+    const link = async (tx: Prisma.TransactionClient) => {
       const market = await tx.market.findUnique({ where: { id: marketId } });
       if (!market) throw new Error(`Market ${marketId} not found`);
       await tx.market.update({
@@ -294,7 +296,9 @@ export async function linkLandedMarket(
           update: { onChainMarketId },
         });
       }
-    });
+    };
+    if (tx) await link(tx);
+    else await prisma.$transaction(link);
     // The question document is now referenced on chain: it must never be unpinned (#328).
     await anchorRefs('MARKET_QUESTION', marketId, `market:${onChainMarketId.toString()}`);
     return true;

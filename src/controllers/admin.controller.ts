@@ -11,7 +11,7 @@ import {
   resumeAgentSchema,
   signatureSchema,
 } from '../validators/admin.validator';
-import { controlsOverview, pauseAgent, resumeAgent } from '../services/agent-controls.service';
+import { controlsOverview, pauseAgent, placeControlHold, resumeAgent } from '../services/agent-controls.service';
 import { defaultDeps, runReconciliation } from '../services/market-reconciler.service';
 import { runMoneyAudit } from '../services/money-audit/run';
 import { v4 as uuidv4 } from 'uuid';
@@ -171,6 +171,24 @@ export async function retireChainSigningKey(req: Request, res: Response): Promis
 /** GET /admin/agents/controls: effective state per scope plus the last 20 audit events. */
 export async function getAgentControls(_req: Request, res: Response): Promise<void> {
   sendSuccess(res, await controlsOverview());
+}
+
+/** POST /admin/resolution/auto-approval/pause. */
+export async function pauseResolutionAutoApproval(req: Request, res: Response): Promise<void> {
+  const body = z.object({ reason: z.string().trim().min(1).max(500) }).safeParse(req.body);
+  if (!body.success) throw new AppError(400, 'VALIDATION_ERROR', 'A reason is required to pause automatic resolution approval');
+  await placeControlHold('MARKET_MAKER', { source: 'resolution_auto', reason: body.data.reason, actor: actor(req) });
+  sendSuccess(res, await controlsOverview());
+}
+
+/** GET /admin/resolution/auto-approval/decisions. */
+export async function getResolutionApprovalDecisions(req: Request, res: Response): Promise<void> {
+  const { page, limit, skip } = parsePagination(req.query as any);
+  const [rows, total] = await Promise.all([
+    prisma.resolutionApprovalDecision.findMany({ orderBy: { createdAt: 'desc' }, skip, take: limit }),
+    prisma.resolutionApprovalDecision.count(),
+  ]);
+  sendSuccess(res, { decisions: rows, pagination: buildPaginationMeta(total, page, limit) });
 }
 
 /** GET /admin/agents/keys: public identities only; never expose secret material. */
