@@ -13,7 +13,7 @@
 import crypto from 'crypto';
 import { StrKey, xdr } from '@stellar/stellar-sdk';
 import { Client as ResolverClient } from '../generated/resolver';
-import type { PriceConfig, SignerConfig } from '../generated/resolver';
+import type { PriceConfig, ScaledPriceConfig, SignerConfig, TwapConfig } from '../generated/resolver';
 
 export type PriceDirectionName = 'Above' | 'AtOrAbove' | 'Below' | 'AtOrBelow';
 
@@ -113,6 +113,33 @@ export function toSignerConfig(spec: Extract<ResolutionSpecJson, { kind: 'signer
   };
 }
 
+export function toScaledPriceConfig(spec: Extract<ResolutionSpecJson, { kind: 'price_scaled' }>): ScaledPriceConfig {
+  return {
+    reflector: spec.reflector,
+    asset: spec.asset.kind === 'stellar'
+      ? { tag: 'Stellar', values: [spec.asset.address] as const }
+      : { tag: 'Other', values: [spec.asset.symbol] as const },
+    threshold: BigInt(spec.threshold),
+    threshold_decimals: spec.thresholdDecimals,
+    direction: { tag: spec.direction, values: undefined },
+    max_staleness: BigInt(spec.maxStaleness),
+  };
+}
+
+export function toTwapConfig(spec: Extract<ResolutionSpecJson, { kind: 'price_twap' }>): TwapConfig {
+  return {
+    reflector: spec.reflector,
+    asset: spec.asset.kind === 'stellar'
+      ? { tag: 'Stellar', values: [spec.asset.address] as const }
+      : { tag: 'Other', values: [spec.asset.symbol] as const },
+    threshold: BigInt(spec.threshold),
+    direction: { tag: spec.direction, values: undefined },
+    window: BigInt(spec.window),
+    min_samples: spec.minSamples,
+    max_gap: BigInt(spec.maxGap),
+  };
+}
+
 export function resolutionSpecScVal(spec: ResolutionSpecJson): xdr.ScVal {
   validateResolutionSpec(spec);
   // price_scaled and price_twap are not ResolutionSpec variants: they are
@@ -146,40 +173,7 @@ function sha256(...parts: Buffer[]): Buffer {
   return h.digest();
 }
 
-/** Encode a ScaledPriceConfig as an ScVal (ScMap, fields sorted by name). */
-function scaledPriceConfigScVal(spec: Extract<ResolutionSpecJson, { kind: 'price_scaled' }>): xdr.ScVal {
-  // ScMap entries are sorted by key symbol name, matching the #[contracttype] encoding.
-  const asset =
-    spec.asset.kind === 'stellar'
-      ? xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('Stellar'), xdr.ScVal.scvString(spec.asset.address)])
-      : xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('Other'), xdr.ScVal.scvString(spec.asset.symbol)]);
-  return xdr.ScVal.scvMap([
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('asset'),              val: asset }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('direction'),          val: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(spec.direction)]) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('max_staleness'),      val: xdr.ScVal.scvU64(xdr.Uint64.fromString(String(spec.maxStaleness))) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('reflector'),          val: xdr.ScVal.scvString(spec.reflector) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('threshold'),          val: xdr.ScVal.scvI128(new xdr.Int128Parts({ hi: xdr.Int64.fromString('0'), lo: xdr.Uint64.fromString(spec.threshold.replace('-', '')) })) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('threshold_decimals'), val: xdr.ScVal.scvU32(spec.thresholdDecimals) }),
-  ]);
-}
-
 /** Encode a TwapConfig as an ScVal. */
-function twapConfigScVal(spec: Extract<ResolutionSpecJson, { kind: 'price_twap' }>): xdr.ScVal {
-  const asset =
-    spec.asset.kind === 'stellar'
-      ? xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('Stellar'), xdr.ScVal.scvString(spec.asset.address)])
-      : xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('Other'), xdr.ScVal.scvString(spec.asset.symbol)]);
-  return xdr.ScVal.scvMap([
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('asset'),       val: asset }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('direction'),   val: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(spec.direction)]) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('max_gap'),     val: xdr.ScVal.scvU64(xdr.Uint64.fromString(String(spec.maxGap))) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('min_samples'), val: xdr.ScVal.scvU32(spec.minSamples) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('reflector'),   val: xdr.ScVal.scvString(spec.reflector) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('threshold'),   val: xdr.ScVal.scvI128(new xdr.Int128Parts({ hi: xdr.Int64.fromString('0'), lo: xdr.Uint64.fromString(spec.threshold.replace('-', '')) })) }),
-    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('window'),      val: xdr.ScVal.scvU64(xdr.Uint64.fromString(String(spec.window))) }),
-  ]);
-}
-
 /** Encode a ResolutionSpecV2 envelope as an ScVal. */
 function specV2ScVal(c: StoredCommitment & { v2: NonNullable<StoredCommitment['v2']> }): xdr.ScVal {
   const rule = resolutionSpecScVal(c.rule);
@@ -219,12 +213,12 @@ export function commitmentHash(c: StoredCommitment): Buffer {
 
     case 'scaled': {
       if (c.rule.kind !== 'price_scaled') throw new SpecDecodeError('scaled scheme requires price_scaled rule');
-      return sha256(DOMAINS.scaled, scaledPriceConfigScVal(c.rule).toXDR());
+      return sha256(DOMAINS.scaled, resolverSpec.nativeToScVal(toScaledPriceConfig(c.rule), udt('ScaledPriceConfig')).toXDR());
     }
 
     case 'twap': {
       if (c.rule.kind !== 'price_twap') throw new SpecDecodeError('twap scheme requires price_twap rule');
-      return sha256(DOMAINS.twap, twapConfigScVal(c.rule).toXDR());
+      return sha256(DOMAINS.twap, resolverSpec.nativeToScVal(toTwapConfig(c.rule), udt('TwapConfig')).toXDR());
     }
   }
 }
@@ -278,8 +272,8 @@ export function validateResolutionSpec(spec: ResolutionSpecJson, opts: ValidateR
     if (!Number.isInteger(spec.minSamples) || spec.minSamples < 1) throw new Error('minSamples must be >= 1');
     if (!Number.isInteger(spec.maxGap) || spec.maxGap <= 0) throw new Error('maxGap must be > 0');
   } else {
-    if (spec.kind === 'price_scaled' && (!Number.isInteger(spec.thresholdDecimals) || spec.thresholdDecimals < 0)) {
-      throw new Error('thresholdDecimals must be >= 0');
+    if (spec.kind === 'price_scaled' && (!Number.isInteger(spec.thresholdDecimals) || spec.thresholdDecimals < 0 || spec.thresholdDecimals > MAX_THRESHOLD_DECIMALS)) {
+      throw new SpecDecodeError(`thresholdDecimals must be between 0 and ${MAX_THRESHOLD_DECIMALS}`);
     }
     // The resolver contract rejects max_staleness == 0 with InvalidConfig, so a
     // market committed with 0 could never be revealed.
@@ -288,4 +282,13 @@ export function validateResolutionSpec(spec: ResolutionSpecJson, opts: ValidateR
   if (opts.forReveal && BigInt(spec.threshold) < 0n) {
     throw new Error('threshold must be >= 0 to reveal a price spec');
   }
+}
+
+export const MAX_THRESHOLD_DECIMALS = 38;
+
+export function marketCommitmentHash(market: { resolutionSpec: unknown; resolutionScheme?: string | null }): Buffer {
+  const rule = market.resolutionSpec as ResolutionSpecJson;
+  const scheme = (market.resolutionScheme ?? 'LEGACY').toLowerCase() as CommitmentScheme;
+  if (!['legacy', 'v2', 'scaled', 'twap'].includes(scheme)) throw new SpecDecodeError(`unknown resolution scheme: ${scheme}`);
+  return commitmentHash({ scheme, rule });
 }

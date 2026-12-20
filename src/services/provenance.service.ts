@@ -21,7 +21,7 @@ import { prisma as defaultPrisma } from '../lib/prisma';
 import { getRedis } from '../lib/redis';
 import { logger } from '../lib/logger';
 import { withTimeout } from '../lib/resilience';
-import { resolutionHash, type ResolutionSpecJson } from '../lib/resolution-spec';
+import { marketCommitmentHash, type ResolutionSpecJson } from '../lib/resolution-spec';
 import { canonicalJson, sha256Hex } from '../utils/hash.util';
 import { AppError } from '../middlewares/error.middleware';
 import {
@@ -456,7 +456,7 @@ export async function buildMarketProvenance(
     } else {
       const verifyCommand = `echo '${JSON.stringify(market.resolutionSpec)}' | npx tsx scripts/hash-resolution-spec.ts`;
       try {
-        const recomputed = resolutionHash(market.resolutionSpec as ResolutionSpecJson).toString('hex').toLowerCase();
+        const recomputed = marketCommitmentHash(market).toString('hex').toLowerCase();
         const dbHash = (market.resolutionHash ?? '').toLowerCase();
         const onChainHash = onChainMarket ? bufToHex(onChainMarket.resolution_hash) : null;
 

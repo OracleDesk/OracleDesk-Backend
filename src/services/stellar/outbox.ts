@@ -312,6 +312,8 @@ export const DOMAIN_KINDS: ReadonlySet<string> = new Set([
   'trade.buy',
   'trade.sell',
   'trace.publish',
+  'trace.commit',
+  'trace.reveal',
   'resolver.price_spec',
   'resolver.resolve_price',
   'resolver.signer_spec',

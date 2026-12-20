@@ -24,7 +24,7 @@ import { config } from '../config';
 import { AppError } from '../middlewares/error.middleware';
 import { pinJson } from '../services/ipfs.service';
 import { anchorRefs } from '../services/pin-ledger.service';
-import { publishTrace, ExpiredError, ChainPendingError } from '../services/chain.service';
+import { publishTrace, revealTrace, ExpiredError, ChainPendingError } from '../services/chain.service';
 import { ChainError } from '../services/stellar/errors';
 import { AgentPausedError } from '../services/agent-controls.service';
 import { agentSigner } from '../services/stellar/clients';
@@ -47,8 +47,6 @@ const MARKET_WAIT_MS = 5 * 60_000;
 const PAUSED_RECHECK_MS = 5 * 60_000;
 const DRY_RUN_RECHECK_MS = 6 * 60 * 60_000;
 const CLAIM_LEASE_MS = 2 * 60_000;
-/** How many of a market's newest registry traces the duplicate check reads. */
-const DUPLICATE_SCAN_LIMIT = 10;
 /** Max state transitions handled for one row in one pass. */
 const MAX_STEPS = 6;
 
@@ -89,6 +87,7 @@ export interface WorkerDeps {
   dryRun?: boolean;
   maxAttempts?: number;
   confirmTimeoutMs?: number;
+  existence?: (input: ExistenceInput) => Promise<ExistenceResult>;
   claim?: (batch: number, now: Date) => Promise<PublicationRow[]>;
 }
 
@@ -100,6 +99,7 @@ interface Ctx {
   dryRun: boolean;
   maxAttempts: number;
   confirmTimeoutMs: number;
+  existence: NonNullable<WorkerDeps['existence']>;
   now: Date;
 }
 
@@ -113,6 +113,7 @@ function ctxFrom(deps: WorkerDeps, now: Date): Ctx {
     dryRun: deps.dryRun ?? config.CHAIN_EXECUTION_MODE === 'dry-run',
     maxAttempts: deps.maxAttempts ?? config.TRACE_PUBLISH_MAX_ATTEMPTS,
     confirmTimeoutMs: deps.confirmTimeoutMs ?? config.TRACE_CONFIRM_TIMEOUT_MS,
+    existence: deps.existence ?? ((input) => findExistingPublication(input, { prisma: deps.prisma, reader: deps.reader })),
     now,
   };
 }
@@ -133,7 +134,7 @@ const hexOf = (h: Buffer | Uint8Array | string) =>
 export async function claimDuePublications(batch: number, now: Date, prisma: any = defaultPrisma): Promise<PublicationRow[]> {
   return prisma.$transaction(async (tx: any) => {
     const rows: PublicationRow[] = await tx.$queryRaw`
-      SELECT "id", "traceId", "action", "payload", "status", "attempts", "submittedTraceId"
+      SELECT "id", "traceId", "action", "payload", "status", "attempts", "submittedTraceId", "mode", "createdAt", "decisionAbandoned"
       FROM "trace_publications"
       WHERE "status" IN ('AWAITING_PIN', 'AWAITING_MARKET', 'READY', 'SUBMITTED')
         AND "nextAttemptAt" <= ${now}
@@ -224,24 +225,21 @@ async function confirm(ctx: Ctx, row: PublicationRow, onChainTraceId: bigint | n
   return { row: { status: S.CONFIRMED }, park: true };
 }
 
-/** Newest-first scan of the market's registry index for this agent + hash. */
-async function findOnChainDuplicate(ctx: Ctx, marketId: bigint, traceHash: string): Promise<bigint | null> {
-  const agent = ctx.publisher.agent().toUpperCase();
-  const count = await ctx.reader.marketTraceCount(marketId);
-  for (let i = count - 1n, seen = 0; i >= 0n && seen < DUPLICATE_SCAN_LIMIT; i--, seen++) {
-    const id = await ctx.reader.marketTraceAt(marketId, i);
-    const onChain = await ctx.reader.getOnChainTraceOrNull(id);
-    if (!onChain) continue;
-    if (String(onChain.agent).toUpperCase() === agent && hexOf(onChain.trace_hash) === traceHash.toLowerCase()) {
-      return id;
-    }
-  }
-  return null;
-}
-
 async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
   switch (row.status) {
     case S.AWAITING_PIN: {
+      if (row.mode === 'reveal') {
+        const trade = await ctx.prisma.trade.findFirst({ where: { traceId: row.traceId }, select: { status: true } });
+        if (trade?.status === 'PENDING') {
+          const age = row.createdAt ? ctx.now.getTime() - row.createdAt.getTime() : 0;
+          if (age < config.TRACE_COMMIT_ORPHAN_MS) {
+            await update(ctx, row.id, { lastError: 'AWAITING_TRADE_RESULT', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
+            return { row: {}, park: true };
+          }
+          await update(ctx, row.id, { decisionAbandoned: true });
+          row.decisionAbandoned = true;
+        }
+      }
       if (row.payload == null) {
         const trace = await loadTrace(ctx, row.traceId);
         if (trace?.traceHash && trace.ipfsCid) {
@@ -362,11 +360,74 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
         await update(ctx, row.id, { status: S.AWAITING_MARKET });
         return { row: { status: S.AWAITING_MARKET }, park: false };
       }
-      if (!ctx.dryRun) {
+      if (!ctx.dryRun && row.mode !== 'reveal') {
         // Never publish a hash twice: trust the indexer link first, then chain state.
         if (trace.onChainTraceId != null) return confirm(ctx, row, trace.onChainTraceId, true);
-        const dup = await findOnChainDuplicate(ctx, trace.market.onChainMarketId, trace.traceHash);
-        if (dup !== null) return confirm(ctx, row, dup, false);
+        const exists = await ctx.existence({ traceId: row.traceId, marketId: trace.market.onChainMarketId,
+          traceHash: trace.traceHash, agent: ctx.publisher.agent() });
+        if (exists.kind === 'FOUND') return confirm(ctx, row, exists.onChainTraceId, false);
+        if (exists.kind === 'IN_FLIGHT' || exists.kind === 'UNKNOWN') {
+          await update(ctx, row.id, {
+            lastError: exists.kind === 'IN_FLIGHT' ? 'DUPLICATE_CHECK_IN_FLIGHT' : `DUPLICATE_CHECK_INCOMPLETE:${exists.reason}`,
+            nextAttemptAt: after(ctx.now, MARKET_WAIT_MS),
+          });
+          return { row: {}, park: true };
+        }
+      }
+      if (row.mode === 'reveal') {
+        const commit = await ctx.prisma.traceCommit.findUnique({ where: { traceId: row.traceId } });
+        if (trace.onChainTraceId !== null) return confirm(ctx, row, trace.onChainTraceId, true);
+        if (commit?.status === 'REVEALED') {
+          if (commit.revealTraceId !== null) return confirm(ctx, row, commit.revealTraceId, false);
+          await update(ctx, row.id, { lastError: 'REVEAL_CONFIRMED_WITHOUT_TRACE_ID', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
+          return { row: {}, park: true };
+        }
+        const revealAttempts = await ctx.prisma.chainTransaction.findMany({
+          where: { kind: 'trace.reveal', refId: row.traceId },
+          select: { id: true, status: true, returnValue: true },
+          orderBy: { createdAt: 'desc' },
+        });
+        const pendingReveal = revealAttempts.find((attempt: any) =>
+          ['BUILT', 'SIGNED', 'SUBMITTED', 'PENDING'].includes(attempt.status),
+        );
+        if (pendingReveal) {
+          await update(ctx, row.id, {
+            lastError: `REVEAL_IN_FLIGHT:${pendingReveal.id}`,
+            nextAttemptAt: after(ctx.now, MARKET_WAIT_MS),
+          });
+          return { row: {}, park: true };
+        }
+        const confirmedReveal = revealAttempts.find((attempt: any) =>
+          attempt.status === 'SUCCESS' && attempt.returnValue != null,
+        );
+        if (confirmedReveal) return confirm(ctx, row, BigInt(String(confirmedReveal.returnValue)), false);
+        const linkedTrade = await ctx.prisma.trade.findFirst({ where: { traceId: row.traceId }, select: { status: true } });
+        if (linkedTrade?.status === 'PENDING') {
+          await update(ctx, row.id, { lastError: 'AWAITING_TRADE_RESULT', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
+          return { row: {}, park: true };
+        }
+        if (commit?.status === 'FAILED') {
+          await update(ctx, row.id, { mode: 'publish', lastError: null });
+          return { row: { mode: 'publish' }, park: false };
+        }
+        if (!commit?.commitId || !commit.salt || !commit.traceHash) {
+          await update(ctx, row.id, { lastError: 'TRACE_COMMIT_NOT_READY', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
+          return { row: {}, park: true };
+        }
+        if (trace.traceHash.toLowerCase() !== commit.traceHash.toLowerCase()) {
+          await update(ctx, row.id, { status: S.FAILED, lastError: 'REVEAL_HASH_MISMATCH' });
+          return { row: { status: S.FAILED }, park: true };
+        }
+        const revealed = await revealTrace({ agent: ctx.publisher.agent(), commit_id: commit.commitId,
+          trace_hash: Buffer.from(commit.traceHash, 'hex'), salt: revealableSalt(Buffer.from(commit.salt), commit.saltKid), ipfs_cid: trace.ipfsCid },
+          undefined, { kind: 'trace.reveal', refId: row.traceId });
+        if (revealed.mode === 'dry-run') {
+          await update(ctx, row.id, { nextAttemptAt: after(ctx.now, DRY_RUN_RECHECK_MS) });
+          return { row: {}, park: true };
+        }
+        await update(ctx, row.id, { status: S.SUBMITTED, submittedTxHash: revealed.txHash, submittedTraceId: revealed.value,
+          nextAttemptAt: after(ctx.now, ctx.confirmTimeoutMs), lastError: null });
+        return { row: { status: S.SUBMITTED, submittedTraceId: revealed.value }, park: true };
       }
       const result = await ctx.publisher.publish(
         {

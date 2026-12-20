@@ -53,6 +53,8 @@ export const TraceDocV1 = z
   .strict();
 
 export type TraceDocV1 = z.infer<typeof TraceDocV1>;
+export const TraceDocV2 = TraceDocV1.extend({ schemaVersion: z.literal(2), hedgePredicates: z.array(HedgePredicateSchema).max(MAX_HEDGE_PREDICATES).nullable().optional() });
+export type TraceDocV2 = z.infer<typeof TraceDocV2>;
 
 const TraceV2Base = TraceDocV1.omit({ schemaVersion: true }).extend({
   schemaVersion: z.literal(2),
@@ -263,4 +265,9 @@ export function buildTraceDoc(params: {
   };
 
   return TraceDocV1.parse(doc);
+}
+
+export function buildTraceDocV2(params: Parameters<typeof buildTraceDoc>[0], now = new Date()): TraceDocV2 {
+  const base = buildTraceDoc({ ...params, createdAt: params.createdAt ?? now });
+  return TraceDocV2.parse({ ...base, schemaVersion: 2, hedgePredicates: params.hedgePredicates ?? null });
 }

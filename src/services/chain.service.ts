@@ -44,9 +44,9 @@ import {
 } from './stellar/failures';
 import { withTimeout, TimeoutError, sleep } from '../lib/resilience';
 import type { Category, Config as MarketCoreConfig, Market as OnChainMarket, Outcome, Position } from '../generated/market-core';
-import type { Trace } from '../generated/reasoning-registry';
+import type { Trace, TraceAction as RegistryTraceAction } from '../generated/reasoning-registry';
 import type { DailyUsage, RiskConfig } from '../generated/treasury';
-import type { PriceConfig, ResolutionState, SignerConfig } from '../generated/resolver';
+import type { PriceConfig, ResolutionState, ScaledPriceConfig, SignerConfig } from '../generated/resolver';
 import { getRedis } from '../lib/redis';
 import {
   chainKey,
@@ -1514,6 +1514,16 @@ const publishTraceImpl = (args: {
     agentClients.reasoningRegistry(signer).publish_trace(args, opts as any), signal, ref,
   );
 
+const commitTraceImpl = (args: { agent: string; market_id: bigint; action: RegistryTraceAction; commitment: Buffer; reveal_deadline_secs: bigint }, signal?: AbortSignal, ref?: WriteRef) =>
+  write<bigint>('TRADER', 'trace_publish', 'reasoningRegistry', 'commit_trace', args, async (opts, signer) =>
+    agentClients.reasoningRegistry(signer).commit_trace(args, opts as any), signal, ref ?? { kind: 'trace.commit' },
+  );
+
+const revealTraceImpl = (args: { agent: string; commit_id: bigint; trace_hash: Buffer; salt: Buffer; ipfs_cid: string }, signal?: AbortSignal, ref?: WriteRef) =>
+  write<bigint>('TRADER', 'trace_publish', 'reasoningRegistry', 'reveal_trace', args, async (opts, signer) =>
+    agentClients.reasoningRegistry(signer).reveal_trace(args, opts as any), signal, ref ?? { kind: 'trace.reveal' },
+  );
+
 // ─── Resolver writes (#90) ───────────────────────────────────────────────────
 // Both calls are permissionless; the agent only pays the fee and provides the
 // source account. Reveal commits the price spec; resolve reads the feed at
@@ -1527,6 +1537,16 @@ export const registerPriceSpec = (
 ) =>
   write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'register_price_spec', { market_id: marketId, spec }, async (opts) =>
     agentClients.resolver().register_price_spec({ market_id: marketId, spec }, opts as any), signal, ref,
+  );
+
+export const registerScaledPriceSpec = (
+  marketId: bigint,
+  spec: ScaledPriceConfig,
+  signal?: AbortSignal,
+  ref: WriteRef = { kind: 'resolver.price_spec' },
+) =>
+  write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'register_scaled_price_spec', { market_id: marketId, spec }, async (opts) =>
+    agentClients.resolver().register_scaled_price_spec({ market_id: marketId, spec }, opts as any), signal, ref,
   );
 
 export const resolvePrice = (
@@ -1594,6 +1614,8 @@ const IMPLS = {
   agentSell: agentSellImpl,
   closeTrade: closeTradeImpl,
   publishTrace: publishTraceImpl,
+  commitTrace: commitTraceImpl,
+  revealTrace: revealTraceImpl,
   registerSignerSpec: registerSignerSpecImpl,
   attest: attestImpl,
   finalizeSigners: finalizeSignersImpl,
@@ -1627,6 +1649,8 @@ export const agentBuy = overridable('agentBuy');
 export const agentSell = overridable('agentSell');
 export const closeTrade = overridable('closeTrade');
 export const publishTrace = overridable('publishTrace');
+export const commitTrace = overridable('commitTrace');
+export const revealTrace = overridable('revealTrace');
 export const marketCoreConfig = overridable('marketCoreConfig');
 export const getPosition = overridable('getPosition');
 export const getPositionWithLedger = overridable('getPositionWithLedger');

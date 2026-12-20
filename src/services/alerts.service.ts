@@ -63,7 +63,68 @@ export interface OpsAlert {
   adminUrl: string;
 }
 
-export type Alert = DisputeAlert | OpsAlert;
+export interface PriceVerifyAlert {
+  kind: 'price_verify';
+  level: AlertLevel;
+  title: string;
+  marketId: string;
+  onChainMarketId: string;
+  eventId: string;
+  verdict: string;
+  detail: string;
+  metrics: Record<string, unknown>;
+}
+
+export interface PriceFeedAlert {
+  kind: 'price_feed';
+  level: 'WARN' | 'CRITICAL';
+  title: string;
+  marketId: string;
+  onChainMarketId: string | null;
+  feed: { reflector: string; asset: string; source?: string };
+  severity: 'WARN' | 'CRITICAL';
+  reasons: string[];
+  secsToClose: number;
+  detail: string;
+}
+
+export interface FeeBudgetAlert {
+  kind: 'fee_budget';
+  level: AlertLevel;
+  title: string;
+  opClass: string;
+  p95ChargedResource?: string;
+  failedFeeChargedStroops?: string;
+  budget: string;
+  utilizationRatio?: number;
+  failedSpendRatio?: number;
+  observedResourceRatio?: number;
+  threshold?: number;
+  detail: string;
+}
+
+export interface TraceVerdictAlert {
+  kind: 'trace_verdict';
+  level: 'CRITICAL';
+  title: string;
+  traceId: string;
+  onChainTraceId: string;
+  agent: string;
+  verdict: string;
+  reason: string | null;
+  effectiveFrom: string | null;
+  verdictVersion: number;
+  agentPaused: boolean;
+  detail: string;
+}
+
+export type Alert =
+  | DisputeAlert
+  | OpsAlert
+  | PriceVerifyAlert
+  | PriceFeedAlert
+  | FeeBudgetAlert
+  | TraceVerdictAlert;
 
 export const isOpsAlert = (a: Alert): a is OpsAlert => a.kind === 'ops';
 
@@ -126,7 +187,6 @@ function webhookEventType(alert: Alert): string {
       return 'oracledesk.fee_budget_alert';
     case 'trace_verdict':
       return 'oracledesk.trace_verdict_alert';
-    case 'dispute':
     default:
       return 'oracledesk.dispute_alert';
   }
@@ -139,7 +199,7 @@ export function webhookSink(url: string, secret = config.ALERT_WEBHOOK_SECRET): 
       // Dispute bodies are byte-for-byte what #92 sent.
       const body = isOpsAlert(alert)
         ? JSON.stringify({ type: 'oracledesk.ops_alert', sentAt: new Date().toISOString(), alert })
-        : JSON.stringify({ type: 'oracledesk.dispute_alert', sentAt: new Date().toISOString(), alert });
+        : JSON.stringify({ type: webhookEventType(alert), sentAt: new Date().toISOString(), alert });
       await post(url, body, secret ? { [SIGNATURE_HEADER]: sign(secret, body) } : {});
     },
   };
@@ -148,6 +208,7 @@ export function webhookSink(url: string, secret = config.ALERT_WEBHOOK_SECRET): 
 const EMOJI: Record<AlertLevel, string> = { INFO: ':information_source:', WARN: ':warning:', CRITICAL: ':rotating_light:' };
 
 function formatSlackLines(alert: Alert): string[] {
+  if (isOpsAlert(alert)) return [slackOpsText(alert)];
   if (alert.kind === 'price_feed') {
     const minsToClose = Math.max(0, Math.floor(alert.secsToClose / 60));
     return [
@@ -195,13 +256,7 @@ export function slackSink(url: string): AlertSink {
         await post(url, JSON.stringify({ text: slackOpsText(alert) }), {});
         return;
       }
-      const remaining = alert.windowRemainingSecs === null ? 'unknown' : `${Math.max(0, Math.floor(alert.windowRemainingSecs / 60))} min`;
-      const lines = [
-        `${EMOJI[alert.level]} *${alert.level}* ${alert.title}`,
-        `Market ${alert.onChainMarketId} · proposed ${alert.proposedOutcome} · verdict ${alert.verdict} · window left ${remaining}`,
-        alert.detail,
-        `Cancel transaction: ${alert.links.cancelTx}`,
-      ].filter(Boolean);
+        const lines = formatSlackLines(alert);
       await post(url, JSON.stringify({ text: lines.join('\n') }), {});
     },
   };
@@ -283,16 +338,20 @@ export class AlertService {
    * Sends a dispute `alert` through every sink that has not delivered it yet.
    * Returns the sink names it newly delivered to.
    */
-  async send(reviewId: string, alert: DisputeAlert): Promise<string[]> {
+  async send(subjectId: string, alert: Exclude<Alert, OpsAlert>): Promise<string[]> {
     if (this.sinks.length === 0) {
-      logger.warn({ subjectId, kind, level: alert.level, title: alert.title }, 'Alert not delivered: no alert sinks configured');
+      logger.warn({ subjectId, kind: alert.kind ?? 'dispute', level: alert.level, title: alert.title }, 'Alert not delivered: no alert sinks configured');
       return [];
     }
     return this.deliver(
       this.sinks,
-      (sink) => `${reviewId}:${alert.level}:${sink.name}`,
+      (sink) => `${subjectId}:${alert.level}:${sink.name}`,
       alert,
-      { reviewId, level: alert.level },
+      {
+        ...(alert.kind === undefined ? { reviewId: subjectId } : {}),
+        subjectId,
+        level: alert.level,
+      },
     );
   }
 
@@ -317,7 +376,7 @@ export class AlertService {
     sinks: AlertSink[],
     dedupeKeyFor: (sink: AlertSink) => string,
     alert: Alert,
-    meta: { reviewId?: string; incidentId?: string; kind?: OpsNotificationKind; level: AlertLevel },
+    meta: { reviewId?: string; subjectId?: string; incidentId?: string; kind?: OpsNotificationKind; level: AlertLevel },
   ): Promise<string[]> {
     const delivered: string[] = [];
     for (const sink of sinks) {
@@ -344,7 +403,7 @@ export class AlertService {
         : { status: 'FAILED', attempts, error: failure };
       const ids = meta.incidentId
         ? { incidentId: meta.incidentId, kind: meta.kind ?? 'open' }
-        : { reviewId: meta.reviewId };
+        : { reviewId: meta.reviewId ?? null, subjectId: meta.subjectId ?? null };
       await prisma.alertDelivery.upsert({
         where: { dedupeKey },
         create: { ...ids, level: meta.level, sink: sink.name, dedupeKey, ...data },

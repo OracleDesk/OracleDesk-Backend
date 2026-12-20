@@ -433,10 +433,18 @@ export const envObjectSchema = z
     RESOLUTION_MIN_INDEPENDENT_SIGNERS: z.string().default('2').transform(Number).pipe(z.number().int().min(0)),
     RESOLUTION_ALLOW_AGENT_RESOLVER: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
     RESOLUTION_DISPUTE_WINDOW_SECS: z.string().default('86400').transform(Number),
+    PRICE_SPEC_SCHEME: z.enum(['legacy', 'scaled']).default('scaled'),
+    TRACE_DUP_SCAN_MAX: z.string().default('50').transform(Number).pipe(z.number().int().min(1).max(500)),
+    TRACE_COMMIT_REVEAL_ENABLED: boolDefault('false'),
+    TRACE_COMMIT_WAIT_MS: z.string().default('20000').transform(Number).pipe(z.number().int().min(0).max(120000)),
+    TRACE_REVEAL_DEADLINE_SECS: z.string().default('3600').transform(Number).pipe(z.number().int().min(60).max(43200)),
+    TRACE_REVEAL_ALERT_BEFORE_SECS: z.string().default('900').transform(Number).pipe(z.number().int().min(30).max(3600)),
+    TRACE_COMMIT_ORPHAN_MS: z.string().default('1800000').transform(Number).pipe(z.number().int().min(60000)),
 
     // ── Evidence-backed attestation (#88) ─────────────────────────────────
     RESOLUTION_ATTESTATION_ENABLED: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
     RESOLUTION_AUTO_APPROVE_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+    RESOLUTION_AUTO_FINALIZE_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
     RESOLUTION_AUTO_APPROVE_MIN_CONFIDENCE: z.string().default('0.90').transform(Number).pipe(z.number().min(0).max(1)),
     RESOLUTION_HIGH_VALUE_THRESHOLD_USDC: z.string().default('10000').transform(Number).pipe(z.number().positive()),
     RESOLUTION_ATTESTATION_POLL_MS: z.string().default('300000').transform(Number).pipe(z.number().int().min(1000)),
@@ -1485,6 +1493,25 @@ export const envSchema = envObjectSchema
         path: ['SEQ_LOCK_MAX_HOLD_MS'],
         message: 'must exceed TIMEOUT_RPC_WRITE_MS + TIMEOUT_RPC_READ_MS and SEQ_LOCK_HEARTBEAT_MS',
       });
+    }
+    if (env.TRACE_COMMIT_REVEAL_ENABLED) {
+      try {
+        const keks = JSON.parse(env.TRACE_KEKS) as Record<string, unknown>;
+        const activeKey = keks[env.TRACE_KEK_ACTIVE];
+        if (typeof activeKey !== 'string' || Buffer.from(activeKey, 'base64').length !== 32) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['TRACE_KEKS'],
+            message: `must contain a 32-byte base64 key named by TRACE_KEK_ACTIVE (${env.TRACE_KEK_ACTIVE}) when commit-reveal is enabled`,
+          });
+        }
+      } catch {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRACE_KEKS'],
+          message: 'must be valid JSON containing the active 32-byte base64 KEK when commit-reveal is enabled',
+        });
+      }
     }
   });
 
