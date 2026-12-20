@@ -5,6 +5,7 @@ import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { canonicalJsonBounded, sha256Hex } from '../utils/hash.util';
 import { sendError } from '../utils/response.util';
+import { IdempotencyKeyRotatedError, SEALED_FORMAT, encryptionConfigured, openResponse, sealResponse, type Sealed } from './idempotency-crypto';
 
 /**
  * Idempotency-Key support for state-changing endpoints (#123), following
@@ -38,6 +39,10 @@ const REPLAY_HEADER_ALLOWLIST = ['content-type', 'location', 'api-version'];
 /** Same spirit as the pino redact list in src/lib/logger.ts. */
 const REDACT_KEY_PATTERN = /token|secret|authorization|password|private.?key/i;
 const TOO_LARGE_MARKER = { __idempotencyResponseTooLarge: true } as const;
+const NEVER_REPLAY_MARKER = { __idempotencyResponseNeverReplayed: true } as const;
+
+/** `exact` replays the stored bytes; `never` keeps only a marker (one-time secrets). */
+export type IdempotencyReplayMode = 'exact' | 'never';
 
 export type IdempotencyStatus = 'IN_PROGRESS' | 'COMPLETED';
 
@@ -50,6 +55,10 @@ export interface IdempotencyRecord {
   responseCode: number | null;
   responseBody: unknown;
   responseHeaders: Record<string, string> | null;
+  responseCiphertext?: Buffer | null;
+  responseNonce?: Buffer | null;
+  responseKeyId?: string | null;
+  responseFormat?: string | null;
 }
 
 export interface IdempotencyScope {
@@ -69,7 +78,7 @@ export interface IdempotencyStore {
    * lock, or any row past `expiresAt`. Conditional, so only one retry wins.
    */
   takeOver(id: string, row: { fingerprint: string; lockedUntil: Date; expiresAt: Date }, now: Date): Promise<boolean>;
-  complete(id: string, code: number, body: unknown, headers: Record<string, string>): Promise<void>;
+  complete(id: string, code: number, body: unknown, headers: Record<string, string>, sealed?: Sealed | null): Promise<void>;
   release(id: string): Promise<void>;
   /** Delete up to `batchSize` expired rows; returns how many were deleted. */
   purgeExpired(now: Date, batchSize: number): Promise<number>;
@@ -94,7 +103,8 @@ export const postgresIdempotencyStore: IdempotencyStore = {
   async find(s) {
     const rows = await prisma.$queryRaw<IdempotencyRecord[]>`
       SELECT "id", "fingerprint", "status", "lockedUntil", "expiresAt",
-             "responseCode", "responseBody", "responseHeaders"
+             "responseCode", "responseBody", "responseHeaders",
+             "responseCiphertext", "responseNonce", "responseKeyId", "responseFormat"
       FROM "idempotency_keys"
       WHERE "scope" = ${s.scope} AND "method" = ${s.method} AND "route" = ${s.route} AND "key" = ${s.key}`;
     return rows[0] ?? null;
@@ -104,13 +114,25 @@ export const postgresIdempotencyStore: IdempotencyStore = {
       UPDATE "idempotency_keys"
       SET "fingerprint" = ${row.fingerprint}, "status" = 'IN_PROGRESS',
           "lockedUntil" = ${row.lockedUntil}, "expiresAt" = ${row.expiresAt},
-          "responseCode" = NULL, "responseBody" = NULL, "responseHeaders" = NULL
+          "responseCode" = NULL, "responseBody" = NULL, "responseHeaders" = NULL,
+          "responseCiphertext" = NULL, "responseNonce" = NULL, "responseKeyId" = NULL, "responseFormat" = NULL
       WHERE "id" = ${id}
         AND (("status" = 'IN_PROGRESS' AND "lockedUntil" < ${now}) OR "expiresAt" < ${now})
       RETURNING "id"`;
     return rows.length > 0;
   },
-  async complete(id, code, body, headers) {
+  async complete(id, code, body, headers, sealed) {
+    if (sealed) {
+      // Sealed rows keep the bytes in bytea; the jsonb column stays null.
+      await prisma.$executeRaw`
+        UPDATE "idempotency_keys"
+        SET "status" = 'COMPLETED', "responseCode" = ${code}, "responseBody" = NULL,
+            "responseCiphertext" = ${sealed.ciphertext}, "responseNonce" = ${sealed.nonce},
+            "responseKeyId" = ${sealed.keyId}, "responseFormat" = ${SEALED_FORMAT},
+            "responseHeaders" = ${JSON.stringify(headers)}::jsonb
+        WHERE "id" = ${id}`;
+      return;
+    }
     await prisma.$executeRaw`
       UPDATE "idempotency_keys"
       SET "status" = 'COMPLETED', "responseCode" = ${code},
@@ -172,30 +194,77 @@ export function requestFingerprint(req: Request, route: string): string {
   );
 }
 
-function replay(res: Response, record: IdempotencyRecord): void {
-  if (
-    record.responseBody !== null &&
-    typeof record.responseBody === 'object' &&
-    (record.responseBody as Record<string, unknown>).__idempotencyResponseTooLarge
-  ) {
+/**
+ * The ciphertext is bound to the row, user, route, request fingerprint and status,
+ * so a copy placed on another row or route fails authentication.
+ */
+function responseAad(id: string, s: IdempotencyScope, fingerprint: string, code: number): Buffer {
+  return Buffer.from(`${id}\n${s.scope}\n${s.method}\n${s.route}\n${fingerprint}\n${code}`, 'utf8');
+}
+
+function replay(res: Response, record: IdempotencyRecord, s: IdempotencyScope): void {
+  const marker = record.responseBody as Record<string, unknown> | null;
+  if (marker !== null && typeof marker === 'object' && marker.__idempotencyResponseTooLarge) {
     sendError(res, 409, 'IDEMPOTENCY_RESPONSE_UNAVAILABLE', 'The original response was too large to store; retry with a new Idempotency-Key');
     return;
+  }
+  if (marker !== null && typeof marker === 'object' && marker.__idempotencyResponseNeverReplayed) {
+    sendError(res, 409, 'IDEMPOTENCY_RESPONSE_UNAVAILABLE', 'The original response cannot be replayed; retry with a new Idempotency-Key');
+    return;
+  }
+  let bytes: Buffer | null = null;
+  if (record.responseFormat === SEALED_FORMAT && record.responseCiphertext && record.responseNonce && record.responseKeyId) {
+    try {
+      const code = record.responseCode ?? 200;
+      bytes = openResponse(
+        {
+          ciphertext: Buffer.from(record.responseCiphertext),
+          nonce: Buffer.from(record.responseNonce),
+          keyId: record.responseKeyId,
+        },
+        responseAad(record.id, s, record.fingerprint, code),
+      );
+    } catch (err) {
+      // Never log the body; the error alone is enough to debug a rotation.
+      logger.warn(
+        { id: record.id, rotated: err instanceof IdempotencyKeyRotatedError },
+        'Idempotency: stored response could not be opened',
+      );
+      sendError(res, 409, 'IDEMPOTENCY_RESPONSE_UNAVAILABLE', 'The original response is no longer available; retry with a new Idempotency-Key');
+      return;
+    }
   }
   for (const [name, value] of Object.entries(record.responseHeaders ?? {})) {
     if (REPLAY_HEADER_ALLOWLIST.includes(name.toLowerCase())) res.setHeader(name, value);
   }
   res.setHeader(REPLAYED_HEADER, 'true');
+  if (bytes) {
+    res.status(record.responseCode ?? 200).send(bytes);
+    return;
+  }
+  // Legacy rows (plain responseBody) replay as before until they expire.
   res.status(record.responseCode ?? 200).json(record.responseBody);
 }
 
 /** Capture the final response, then store it (2xx/4xx) or release the key (5xx). */
-function captureAndStore(res: Response, id: string): void {
+function captureAndStore(res: Response, id: string, s: IdempotencyScope, fingerprint: string, mode: IdempotencyReplayMode): void {
   let body: unknown;
+  let sent: Buffer | undefined;
   const originalJson = res.json.bind(res);
   res.json = ((payload: unknown) => {
     body = payload;
     return originalJson(payload);
   }) as Response['json'];
+  // Keep the exact bytes the client received (first send only).
+  const originalSend = res.send.bind(res);
+  res.send = ((chunk: unknown) => {
+    if (sent === undefined) {
+      sent = Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(typeof chunk === 'string' ? chunk : JSON.stringify(chunk ?? null), 'utf8');
+    }
+    return originalSend(chunk as never);
+  }) as Response['send'];
 
   res.on('finish', () => {
     const code = res.statusCode;
@@ -209,18 +278,38 @@ function captureAndStore(res: Response, id: string): void {
       const value = res.getHeader(name);
       if (value !== undefined) headers[name] = String(value);
     }
+    const failed = (err: unknown) => logger.error({ err, id }, 'Idempotency: failed to store response');
+    if (mode === 'never') {
+      store.complete(id, code, NEVER_REPLAY_MARKER, {}).catch(failed);
+      return;
+    }
+    if (sent !== undefined && encryptionConfigured()) {
+      if (sent.length > MAX_STORED_BODY_BYTES) {
+        store.complete(id, code, TOO_LARGE_MARKER, headers).catch(failed);
+        return;
+      }
+      try {
+        const sealed = sealResponse(sent, responseAad(id, s, fingerprint, code));
+        store.complete(id, code, null, headers, sealed).catch(failed);
+      } catch (err) {
+        failed(err);
+      }
+      return;
+    }
+    // No encryption key configured: legacy redacted JSON body.
     const redacted = redactSensitive(body ?? null);
     const size = Buffer.byteLength(JSON.stringify(redacted) ?? 'null', 'utf8');
     const stored = size > MAX_STORED_BODY_BYTES ? TOO_LARGE_MARKER : redacted;
-    store.complete(id, code, stored, headers).catch((err) => logger.error({ err, id }, 'Idempotency: failed to store response'));
+    store.complete(id, code, stored, headers).catch(failed);
   });
 }
 
-export function idempotent(opts: { required?: boolean; ttlHours?: number; lockSeconds?: number } = {}): RequestHandler {
+export function idempotent(opts: { required?: boolean; ttlHours?: number; lockSeconds?: number; replay?: IdempotencyReplayMode } = {}): RequestHandler {
   return named(opts.required ? 'idempotent(required)' : 'idempotent', idempotentImpl(opts));
 }
 
-function idempotentImpl(opts: { required?: boolean; ttlHours?: number; lockSeconds?: number } = {}): RequestHandler {
+function idempotentImpl(opts: { required?: boolean; ttlHours?: number; lockSeconds?: number; replay?: IdempotencyReplayMode } = {}): RequestHandler {
+  const mode: IdempotencyReplayMode = opts.replay ?? 'exact';
   const ttlMs = (opts.ttlHours ?? DEFAULT_TTL_HOURS) * 3_600_000;
   const lockMs = (opts.lockSeconds ?? DEFAULT_LOCK_SECONDS) * 1_000;
 
@@ -249,7 +338,7 @@ function idempotentImpl(opts: { required?: boolean; ttlHours?: number; lockSecon
     try {
       const claimedId = await store.claim(scope, { id: uuidv4(), ...row });
       if (claimedId) {
-        captureAndStore(res, claimedId);
+        captureAndStore(res, claimedId, scope, fingerprint, mode);
         next();
         return;
       }
@@ -269,13 +358,13 @@ function idempotentImpl(opts: { required?: boolean; ttlHours?: number; lockSecon
       }
 
       if (!expired && existing.status === 'COMPLETED') {
-        replay(res, existing);
+        replay(res, existing, scope);
         return;
       }
 
       const stale = expired || existing.lockedUntil.getTime() < now.getTime();
       if (stale && (await store.takeOver(existing.id, row, now))) {
-        captureAndStore(res, existing.id);
+        captureAndStore(res, existing.id, scope, fingerprint, mode);
         next();
         return;
       }

@@ -196,6 +196,8 @@ export const envObjectSchema = z
     URI_REQUEST_SIGNING_SECRET: optionalString,
     // Dedicated Ed25519 key for signing reasoning traces (#273); never reused.
     TRACE_SIGNING_KEY: optionalString,
+    // 32-byte base64 AES-256-GCM key sealing stored idempotent responses (#477).
+    IDEMPOTENCY_ENCRYPTION_KEY: optionalString,
     TRACE_SIGNING_PREVIOUS_KEYS: commaList(
       z.string().regex(/^[0-9a-f]{64}$/i, 'must be a 64-char hex Ed25519 public key'),
       '',

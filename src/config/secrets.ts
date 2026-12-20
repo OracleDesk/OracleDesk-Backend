@@ -30,6 +30,7 @@ export const SECRET_NAMES = [
   'URI_REQUEST_SIGNING_SECRET',
   'TRACE_SIGNING_KEY',
   'X402_ALLOWANCE_HMAC_SECRET',
+  'IDEMPOTENCY_ENCRYPTION_KEY',
   'DATABASE_URL',
 ] as const;
 
@@ -76,6 +77,7 @@ interface ResolvedSecrets {
   URI_REQUEST_SIGNING_SECRET?: string;
   TRACE_SIGNING_KEY?: string;
   X402_ALLOWANCE_HMAC_SECRET?: string;
+  IDEMPOTENCY_ENCRYPTION_KEY?: string;
   DATABASE_URL: string;
   AGENT_SECRET_KEY?: string;
   NODE_ENV?: string;
@@ -182,6 +184,9 @@ export function validateSecrets(
     // Never echo the key; only say that it could not be parsed.
     const problem = entitlementKeyProblem(values.ENTITLEMENT_SIGNING_KEY);
     if (problem) problems.push(`ENTITLEMENT_SIGNING_KEY ${problem}`);
+  }
+  if (values.IDEMPOTENCY_ENCRYPTION_KEY && Buffer.from(values.IDEMPOTENCY_ENCRYPTION_KEY, 'base64').length !== 32) {
+    problems.push('IDEMPOTENCY_ENCRYPTION_KEY must be 32 bytes, base64 encoded');
   }
   if (values.RECEIPT_SIGNING_KEY) {
     const problem = entitlementKeyProblem(values.RECEIPT_SIGNING_KEY);
