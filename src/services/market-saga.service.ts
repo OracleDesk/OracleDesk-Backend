@@ -27,6 +27,7 @@ import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import type { MarketGenerationRun, GenerationRunState } from '@prisma/client';
 import { prisma } from '../lib/prisma';
+import { reviveTracePublicationsForMarket } from './market-landing.service';
 import { logger } from '../lib/logger';
 import { config } from '../config';
 import { AppError } from '../middlewares/error.middleware';
@@ -91,6 +92,7 @@ export interface RunContext {
   run: MarketGenerationRun;
   outputs: RunOutputs;
   priority: Priority;
+  signal?: AbortSignal;
 }
 
 interface StepResult {
@@ -184,7 +186,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
     const signals = await loadSignalSnapshot(snapshotId);
     let generated;
     try {
-      generated = await generateMarketQuestion(signals, genContext(ctx.priority));
+      generated = await generateMarketQuestion(signals, genContext(ctx.priority), { signal: ctx.signal });
     } catch (err) {
       if (err instanceof LlmBudgetExceeded) {
         if (await claimDailyOnce('budget-exceeded')) {
@@ -396,7 +398,10 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         txHash: ctx.outputs.chainTxHash ?? null,
       });
       if (found !== null) {
-        await prisma.market.update({ where: { id: market.id }, data: { onChainMarketId: found, status: 'ACTIVE' } });
+        await prisma.$transaction(async (tx) => {
+          await tx.market.update({ where: { id: market.id }, data: { onChainMarketId: found, status: 'ACTIVE' } });
+          await reviveTracePublicationsForMarket(market.id, tx);
+        });
         return { outputs: { onChainMarketId: found.toString() }, next: 'CHAIN_CONFIRMED' };
       }
     }
@@ -424,7 +429,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         sourceWeightSet: sourceWeightSet ?? undefined,
       } as any,
       { purpose: ctx.priority === 'admin' ? 'admin_trace_hedge' : 'trace_hedge', priority: ctx.priority },
-      { upstreamProvenance: proposalProvenance ? [proposalProvenance] : [] },
+      { signal: ctx.signal, upstreamProvenance: proposalProvenance ? [proposalProvenance] : [] },
     );
     return {
       outputs: {
@@ -455,6 +460,7 @@ export async function startRun(
 ): Promise<string> {
   const run = await prisma.marketGenerationRun.create({
     data: {
+      id: crypto.randomUUID(),
       trigger,
       state: 'STARTED',
       cycleId: opts.cycleId ?? null,
@@ -548,7 +554,7 @@ export async function advance(
       try {
         const hook = sagaFaultHooks.get(state);
         if (hook) await hook(run, 'beforeStep');
-        const result = await stepFn({ run, outputs, priority });
+        const result = await stepFn({ run, outputs, priority, signal: opts.signal });
         if (hook) await hook(run, 'afterEffect');
         const merged = jsonSafe({ ...outputs, ...(result.outputs ?? {}) });
         // Never write back a stale in-memory null: leave the column untouched when no step output carries a marketId.
@@ -571,6 +577,11 @@ export async function advance(
         if (err instanceof FencedOutError) {
           logger.warn({ runId, workerId }, 'Market saga: lease lost; another worker owns the run');
           return (await prisma.marketGenerationRun.findUnique({ where: { id: runId } })) ?? run;
+        }
+        if (opts.signal?.aborted && state === 'CHAIN_CONFIRMED') {
+          // The market is already on-chain; keep this step resumable without
+          // counting cancellation as an attempt failure.
+          break;
         }
         const attempts = run.attempts + 1;
         const permanent = isPermanent(err, attempts);

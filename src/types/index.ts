@@ -106,6 +106,7 @@ export interface ProbabilityEstimate {
  * can anchor on the number it is supposed to disagree with.
  */
 export interface ForecastInput {
+  signal?: AbortSignal;
   marketId: string;
   question: string;
   category: MarketCategory | string;

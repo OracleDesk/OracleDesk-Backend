@@ -23,6 +23,9 @@ import { AppError } from '../middlewares/error.middleware';
 import { assertAgentActive } from '../services/agent-controls.service';
 import { freshnessMeta } from '../lib/freshness';
 import { readIndexerState, type IndexerState } from '../services/indexer/state';
+import { buildMarketProvenance } from '../services/provenance.service';
+import { sha256Hex } from '../utils/hash.util';
+import { checkETagMatch } from '../utils/etag.util';
 
 
 /** Adds the contract category and indexer freshness status (#10). BigInts are stringified by the app's JSON replacer. */
