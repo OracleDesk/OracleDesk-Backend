@@ -24,6 +24,9 @@ import { AppError } from '../middlewares/error.middleware';
 import { assertAgentActive } from '../services/agent-controls.service';
 import { freshnessMeta } from '../lib/freshness';
 import { readIndexerState, type IndexerState } from '../services/indexer/state';
+import { buildMarketProvenance } from '../services/provenance.service';
+import { sha256Hex } from '../utils/hash.util';
+import { checkETagMatch } from '../utils/etag.util';
 
 
 const jobTracker: Map<string, JobRecord> = new Map();

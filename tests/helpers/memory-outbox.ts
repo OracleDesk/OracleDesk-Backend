@@ -91,6 +91,10 @@ export function memoryStore(): MemoryStore {
       const row = rows.get(id);
       if (row) row.error = error;
     },
+    async recordLandedEvidence(id, ledger) {
+      const row = rows.get(id);
+      if (row && row.landedEvidenceLedger == null) row.landedEvidenceLedger = ledger;
+    },
     async clearHandled(id, handledAt) {
       const row = rows.get(id);
       if (!row || !row.handledAt || row.handledAt.getTime() !== handledAt.getTime()) return false;

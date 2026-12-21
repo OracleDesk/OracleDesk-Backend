@@ -11,6 +11,12 @@ import { generateEntitlementKey } from '../services/entitlement/keys';
 dotenv.config();
 
 const optionalString = z.string().default('');
+const llmClassPolicySchema = z.record(z.enum(['dispute', 'admin', 'generation', 'forecast', 'hedge', 'canary', 'other']), z.object({
+  guaranteePct: z.number().min(0).max(100),
+  capPct: z.number().min(0).max(100),
+  canBorrow: z.boolean(),
+  bucketReserve: z.number().int().nonnegative(),
+}));
 
 const stellarAccount = z
   .string()
@@ -603,6 +609,7 @@ export const envObjectSchema = z
     // CHAIN_PENDING and leaving resolution to the worker.
     OUTBOX_INLINE_WAIT_MS: z.string().default('30000').transform(Number)
       .pipe(z.number().int().min(1000)),
+    OUTBOX_EVIDENCE_ALERT_MS: z.string().default('600000').transform(Number).pipe(z.number().int().min(60_000)),
 
     // Spec compatibility gate (#34). Empty derives from the execution mode:
     // live → enforce (refuse to start on breaking spec/wasm drift), dry-run →
@@ -930,6 +937,8 @@ export const envObjectSchema = z
 
     // ── Trace publication queue (Issue #131) ──────────────────────────────
     TRACE_PUBLISH_ENABLED: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
+    TRACE_BACKED_TRADES: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+    TRACE_BACKING_WAIT_MS: z.string().default('20000').transform(Number).pipe(z.number().int().min(1000)),
     TRACE_PUBLISH_CRON: z.string().default('*/30 * * * * *'),
     TRACE_PUBLISH_MAX_ATTEMPTS: z
       .string()
@@ -1074,6 +1083,7 @@ export const envObjectSchema = z
     // ── Chain read cache (Issue #98) ───────────────────────────────────────
     CHAIN_CACHE_ENABLED: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
     CHAIN_CACHE_TTL_MS: z.string().default('5000').transform(Number),
+    TREASURY_GATE_TTL_MS: z.string().default('15000').transform(Number).pipe(z.number().int().min(1)),
     CHAIN_CACHE_NEG_TTL_MS: z.string().default('2000').transform(Number),
     CHAIN_CACHE_WAIT_MS: z.string().default('1500').transform(Number),
   });

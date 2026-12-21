@@ -43,6 +43,7 @@
 import type Redis from 'ioredis';
 
 export type Provider = 'anthropic' | 'gemini' | 'openai';
+export const PROVIDERS = ['anthropic', 'gemini', 'openai'] as const satisfies readonly Provider[];
 export type Priority = 'cron' | 'admin';
 export type PurposeClass = 'dispute' | 'admin' | 'generation' | 'forecast' | 'hedge' | 'canary' | 'other';
 export const PURPOSE_CLASSES: readonly PurposeClass[] = [
@@ -897,6 +898,7 @@ export class MemoryGuardStore implements LlmGuardStore {
       tokens: b.tokens,
       costMicros: b.costMicros,
       reserved: b.reserved,
+      byClass,
       breakers: {
         anthropic: this.effective('anthropic', now),
         gemini: this.effective('gemini', now),

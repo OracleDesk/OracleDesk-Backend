@@ -1,12 +1,12 @@
 {
-  "source": "OracleDesk-SmartContract@351a1a1e007ce916c08ac0a742fa23948b078dcf",
-  "commit": "351a1a1e007ce916c08ac0a742fa23948b078dcf",
+  "source": "OracleDesk-SmartContract@de05510b4296e694d965cf75238c35c627823e76",
+  "commit": "de05510b4296e694d965cf75238c35c627823e76",
   "network": "testnet",
   "contracts": {
     "marketCore": {
       "binding": "market-core.ts",
       "contractId": "CC4MMHWZ6ZRYAOQRR42KIIWNEZNFM4CWQ5Y4NNWTWNRUYH2O7E3SRK2O",
-      "specSha256": "8d8a4458dcad1c462d5e4d8a1a2908fd323b75e06f3e5fa87d889879fbca5eb5",
+      "specSha256": "e1588324dcd07ef452f0d8aeeb8eb9cce77601ecac1bdfe5a48c31e713cead0a",
       "expectedWasmHash": null,
       "entries": [
         {
@@ -17,17 +17,27 @@
         {
           "kind": "event",
           "name": "AdminTransferCancelled",
-          "sha256": "1c582c802d283137bca3ead164b92bd2abab5c4ce508228623d16164bc334c3a"
+          "sha256": "4514a18a81f00f3cb5908b9bf92fd8b7c0f3945f24548fba6ec7d2e72e9449a6"
         },
         {
           "kind": "event",
           "name": "AdminTransferProposed",
-          "sha256": "4b192858830b8ff5b76ae3e72bd453d74b38a9347dc534c6507e8655922b3d26"
+          "sha256": "48f74f98f411d5317104b50e7dc0910d6d64ddd7cb30f0567d79e396272b8d27"
         },
         {
           "kind": "event",
           "name": "AdminTransferred",
-          "sha256": "9961930626a5f142712561e5c93e0be473db3008dcde48db7a14f1d98af6dc5e"
+          "sha256": "50dd223e6040ee024c41411ae80fe34f2b4eba77f938542451009d7de7c40e26"
+        },
+        {
+          "kind": "event",
+          "name": "DefaultBreakerSet",
+          "sha256": "a0e285c592b0d836723921f756ae42ebbb7505de71ea23af81d7585a32899e09"
+        },
+        {
+          "kind": "event",
+          "name": "DefaultBreakerV2Set",
+          "sha256": "ae813b8f47080bfe906be6167ec0c440720f5ce5f1ae64e0731421f2265bf6fa"
         },
         {
           "kind": "event",
@@ -36,58 +46,83 @@
         },
         {
           "kind": "event",
+          "name": "DefaultLpExpirySet",
+          "sha256": "edc68e57564d78f95515647d8a7f5b8d7899ad54aa932b10919d0e5ec774b3db"
+        },
+        {
+          "kind": "event",
+          "name": "DefaultOracleBucketSet",
+          "sha256": "69705ecfbba8e8aa53c8debbc177df213d3b381f6ea005a0be1487d821adbb7a"
+        },
+        {
+          "kind": "event",
+          "name": "DefaultRedeemHorizonSet",
+          "sha256": "9322735594b0c2ef697fce72cebada7df4feb668f024598ebd25d4873228d0c5"
+        },
+        {
+          "kind": "event",
           "name": "FeesSwept",
-          "sha256": "9785e2f65e2e0c483fe7d8d40bcffadaf49810678610c14305fffdeade06e678"
+          "sha256": "66d2bdd8e1440c401a73873a5ed3950f77a57328154d2e51a041c8d41dd66107"
         },
         {
           "kind": "event",
           "name": "FeesSweptTo",
-          "sha256": "ac35822db3b7506849259c25f7539c7112c83ba4e12199dfca8e49972c63568f"
+          "sha256": "1af631e0041b402609c7cb1a811e2764c03087ee3dc848bc47b70ccb58885873"
         },
         {
           "kind": "event",
           "name": "LpFeesClaimed",
-          "sha256": "b74407f59d8c1759fea1782c0e1b6d299371dfae7afa634106062ee1e02b40e9"
+          "sha256": "931294ad3c8ac714698250e3816ae46ec4ffcb18093bbd120aab47952b7c18f8"
         },
         {
           "kind": "event",
           "name": "LpTransferred",
-          "sha256": "86dfda07305e8c012072bc4c5334b271d14fb01ba89221817288da12fe313e9b"
+          "sha256": "4927c8ac65911bdb893d8855bc103e30bf9ca14e2f7fcd7dcda62cb819e9952e"
         },
         {
           "kind": "event",
           "name": "MarketCreated",
-          "sha256": "81d17a9b472bfae2fa72c05a66d0630c2db44ad59ab832f4fada42e36c63b630"
+          "sha256": "9c66e771923b4f1939f881bc8b58e73567edea27b93c5be5ad0a8a52064c9e32"
+        },
+        {
+          "kind": "event",
+          "name": "MarketCreatedV2",
+          "sha256": "4bed530b877e0ba69c6d7673e376f142cae63fb560dafa5abdb7a56d294c4872"
         },
         {
           "kind": "event",
           "name": "MarketFinalized",
-          "sha256": "0091ff04839e195e83981ac9cd3cf7ce392b6ff9cfc1dcc984b3ada14ff72ce1"
+          "sha256": "75ffb168c91ff1e151a81d698ece4740220e6a6ad1fdfc40c208bf60dadfb196"
         },
         {
           "kind": "event",
           "name": "MarketFinalizedSplit",
-          "sha256": "3a9554cb9d8c2aa253f8162a57fd07ab358c474534df9c415bbccf4c2c93d573"
+          "sha256": "583329ea30a5b76ae183ff51aff70d98ffbd908a8aec2be6b7ff241a5b5d8984"
         },
         {
           "kind": "event",
           "name": "MarketResolved",
-          "sha256": "c2adaf97b13d79e9536cd5bc647cb2923f02267661f53054682f9b344f9d1d76"
+          "sha256": "c304ff7e8cf56bd2116487df077d407540940b25f3db90bb285dc5c44b33fb69"
+        },
+        {
+          "kind": "event",
+          "name": "MarketResolverCancelled",
+          "sha256": "8153dfeb3bc583467741e4a5234ba304dafb998bf1792610d6de89efa3b71548"
         },
         {
           "kind": "event",
           "name": "MarketResolverChanged",
-          "sha256": "d745096b37e6d48da9a85a0c7a434e83cbec500d1d1cf92a6aada3832b7f8fa3"
+          "sha256": "86eafc8e3c1f0a64a6428cf7c10f272a705e6c17de398992e2ad53af387279f5"
         },
         {
           "kind": "event",
           "name": "MarketResolverProposed",
-          "sha256": "5c9fa6a705c0df4742bb631491bf46591c8a2412ee7cd98a48d5c8c24289cf81"
+          "sha256": "9789df3e0ad724127bde37d5b1d467c24698f99c3985ed81f1da8016d9ad2c8e"
         },
         {
           "kind": "event",
           "name": "OracleGrown",
-          "sha256": "bb4530bf00fe885603da0ce5c327950e0ea3386c0960a9fded1621233e1a9830"
+          "sha256": "b9d81ea556698bc4a403d74aff84bd364382013d2525836f35feeeca8446d602"
         },
         {
           "kind": "event",
@@ -107,47 +142,62 @@
         {
           "kind": "event",
           "name": "PositionsPurged",
-          "sha256": "b4627054753819a2a347e7fccc2eb4c6de91d1c767384250081129282a316e80"
+          "sha256": "86a8562bf8095b8de4dc87ce8e4d791d74c0f864b8a193c2b7459c8ee9820391"
         },
         {
           "kind": "event",
           "name": "PositionTransferred",
-          "sha256": "befe3189f4eb4ef2a29f0b71bae91f0e04809de8960c32a68f0a03197163a5e7"
+          "sha256": "1f2d05ad3ca55a7a3a1729b73622f5c6a38ab5ed25ab4d3401b7c2803c1a4614"
         },
         {
           "kind": "event",
           "name": "ProtocolFeeShareChanged",
-          "sha256": "10bd8691fdda235a0ce1db171921e11d6893e38e9b9bc677aba55d200eb6e7f4"
+          "sha256": "00b0f6930c0fba1db9988c5895dd80c25d9ceb9b88f0830eecd2fa147a1deab5"
         },
         {
           "kind": "event",
           "name": "Redeemed",
-          "sha256": "71435248a6218e254fe4e1329f9ef43d29d404f3d809c993364fa5d57f377ef8"
+          "sha256": "397408fdc59c0da746970358ec3d8f605b1c08cdf897805f282c7832f4809bb4"
         },
         {
           "kind": "event",
           "name": "ResolverChanged",
-          "sha256": "8b893021805c69414efb70eb0df8e3ed78160aa941232dfa4f084b774083dcba"
+          "sha256": "f146c0aca0527efb25ad7eb75cf5eee9aaf2ebcee1c9f2f19c0c510bec59099f"
+        },
+        {
+          "kind": "event",
+          "name": "ResolverProposalCancelled",
+          "sha256": "73ce91e146cf9c948f66f445d52333ccbb638e3ec17d334a7a0f1e2f9144f56e"
         },
         {
           "kind": "event",
           "name": "ResolverProposed",
-          "sha256": "3b1165743adca3aef62190b03aaa8d54b1cbcafb11af2fbb2ca4ddfb14933993"
+          "sha256": "8a2307f621074afa2ff40902d427e582030241c0d0e5417fcd7d0610eea03a7e"
         },
         {
           "kind": "event",
           "name": "Trade",
-          "sha256": "d426d1a7a3c822f0a1e76dd8f531f4a319d8f1bad078d8fa0e4051a9e80e4241"
+          "sha256": "5d113fd93d8ffee6a480f3d66e13e05daf4437434c3e30a5d5a4ec08b42c5f4f"
+        },
+        {
+          "kind": "event",
+          "name": "TradeV2",
+          "sha256": "fdb16cd947c986db8c5d877c6920d8eaac84639fbabb313facb523e83885d68b"
         },
         {
           "kind": "event",
           "name": "TreasuryChanged",
-          "sha256": "f5d22988e3b7cdb09d5973054003052817f515260a4db247ea9f80a7cda0e2f3"
+          "sha256": "f7116311f436dea7da3223ba5d93f9b71e6f54a7097f38e36c65d9e933885624"
+        },
+        {
+          "kind": "event",
+          "name": "TreasuryProposalCancelled",
+          "sha256": "b07439a67114f5c3f8c4e5c64ac0b3ef9f6324a558ff6c19ae7d6c16819f9779"
         },
         {
           "kind": "event",
           "name": "TreasuryProposed",
-          "sha256": "ec0dadf2b7a6379db276bb3a9a379b1bc7b1e747afda5715302765881b2a703b"
+          "sha256": "3fee1c8b8dd621a955a240d7dee44c188237e787240437c39f3d592e88865279"
         },
         {
           "kind": "function",
@@ -218,6 +268,16 @@
           "kind": "function",
           "name": "cancel_market_resolver",
           "sha256": "37546dbcaece10958a386285e7866d0ccf114ece74840e37422e8e57a8b94ed7"
+        },
+        {
+          "kind": "function",
+          "name": "cancel_resolver_proposal",
+          "sha256": "fa7b4836023c429750022478de420d6e09f74dac113c671e24c8c31799c193b8"
+        },
+        {
+          "kind": "function",
+          "name": "cancel_treasury_proposal",
+          "sha256": "5f6a7921fd39563cc36520d4daa6bba9834a01c2e95474706880878b79167073"
         },
         {
           "kind": "function",
@@ -744,13 +804,48 @@
     "treasury": {
       "binding": "treasury.ts",
       "contractId": "CBTFA3EPQ63PL5XXHOMU4LRDCAB2MHKOLEPDQI7E7TNK454YNBOMZLYB",
-      "specSha256": "4b19e552439149f465edc306daa55bee80a2278206d8d1c498b68a20374d2fd4",
+      "specSha256": "68203f0b39471c75fe03ce651cb61da7d630e17dc6a87b9b80a289f50dad4d71",
       "expectedWasmHash": null,
       "entries": [
         {
           "kind": "error",
           "name": "Error",
-          "sha256": "3f96e1bce637c35ff397636e524a57688953d43eff0a71f5c3c411a75a652761"
+          "sha256": "dd557477da660115b37f49141fa6aea57258ded23fe96729130156d170350fb1"
+        },
+        {
+          "kind": "event",
+          "name": "AdminOpCancelled",
+          "sha256": "293a0e24aed4b2f8acf979b95a29872ff29f98463cc14767a061a040f60670bc"
+        },
+        {
+          "kind": "event",
+          "name": "AdminOpExecuted",
+          "sha256": "b0af754b206783b71be5a7856e8747825c34720ba12ba6d513d94557485da842"
+        },
+        {
+          "kind": "event",
+          "name": "AdminOpExpired",
+          "sha256": "86a7f36ca33dc0c5e7b613947a88d48af8410f220f4f69de27a0b20b9aedfd4a"
+        },
+        {
+          "kind": "event",
+          "name": "AdminOpProposed",
+          "sha256": "35de0a16cb21615bc5444b4e129c3cab22824d68319194041fef53c82e14063d"
+        },
+        {
+          "kind": "event",
+          "name": "AdminTransferCancelled",
+          "sha256": "1c582c802d283137bca3ead164b92bd2abab5c4ce508228623d16164bc334c3a"
+        },
+        {
+          "kind": "event",
+          "name": "AdminTransferProposed",
+          "sha256": "4b192858830b8ff5b76ae3e72bd453d74b38a9347dc534c6507e8655922b3d26"
+        },
+        {
+          "kind": "event",
+          "name": "AdminTransferred",
+          "sha256": "9961930626a5f142712561e5c93e0be473db3008dcde48db7a14f1d98af6dc5e"
         },
         {
           "kind": "event",
@@ -776,6 +871,11 @@
           "kind": "event",
           "name": "AgentRemoved",
           "sha256": "db6ec92c44c42bb09d606347deb73c04d350e2a17afc20c1e09b6fa3808a71aa"
+        },
+        {
+          "kind": "event",
+          "name": "AgentSlotReclaimed",
+          "sha256": "f053f147ceb692bf1407cd8425c47801e618c1ae0e9605e8b3fe5c7031668651"
         },
         {
           "kind": "event",
@@ -819,8 +919,33 @@
         },
         {
           "kind": "event",
+          "name": "DataBudgetProposed",
+          "sha256": "3473e65f999a6120a8face61a5b2efd9cb1c046906a28f3251f73f0e959cd984"
+        },
+        {
+          "kind": "event",
+          "name": "DataSpendFunded",
+          "sha256": "344f2150092d0df549a0bfaacebdb853f3fbaf2e5e284b89fffa2a36d52e8273"
+        },
+        {
+          "kind": "event",
+          "name": "DepositCancelled",
+          "sha256": "f7710641540f50123efccdb804c00775291221ff3bad471ee2da9ecefce6e82c"
+        },
+        {
+          "kind": "event",
           "name": "Deposited",
           "sha256": "661ccd7d947a16afe7133f285ce11710687ab56784b475cbf5e9fe6e549c91f9"
+        },
+        {
+          "kind": "event",
+          "name": "DepositRequested",
+          "sha256": "e7e565bb102852f8acfd56e490949cc7c055422eb07f76688b1297414729e362"
+        },
+        {
+          "kind": "event",
+          "name": "DepositSettled",
+          "sha256": "88ed2c5afe422202ddb7995666f445ba6cc66ea793818d9f0565059e94121cef"
         },
         {
           "kind": "event",
@@ -831,6 +956,16 @@
           "kind": "event",
           "name": "EmergencyWithdrawn",
           "sha256": "ccd273c041e1f2933c6e5da7e0d479c1396edf183adc3507d92039153e8d839e"
+        },
+        {
+          "kind": "event",
+          "name": "EpochClosed",
+          "sha256": "247cb795ca347877516979d2e7e5e83f41009e80c7a4b4a98927e5119b290ccf"
+        },
+        {
+          "kind": "event",
+          "name": "EpochsMigrated",
+          "sha256": "1ad3a697551f7d544caeebdf8a33b42f676b86db9f4b8b58fe009ee4104dc5cd"
         },
         {
           "kind": "event",
@@ -869,6 +1004,11 @@
         },
         {
           "kind": "event",
+          "name": "MigrationCarriedCapped",
+          "sha256": "7d337776075c7663e9418951506b701a86900586e5b6f54139a972eae7800ad4"
+        },
+        {
+          "kind": "event",
           "name": "MigrationCompleted",
           "sha256": "cd145388fbb4db32e86a23443992b636308106d93806b301045f3535b3e286ef"
         },
@@ -876,6 +1016,11 @@
           "kind": "event",
           "name": "MigrationReceived",
           "sha256": "4c1b7b45bd1ad2b169210a7e6eb146b1310934ec513f9e69c03a1305690ba831"
+        },
+        {
+          "kind": "event",
+          "name": "ModeChanged",
+          "sha256": "925a842720f75c72e17d62ae3c0b7bc5d3461b0d0e2fe6a00ea7a1c119b73b9a"
         },
         {
           "kind": "event",
@@ -919,6 +1064,21 @@
         },
         {
           "kind": "event",
+          "name": "RedeemCancelled",
+          "sha256": "75c743fd3c0d8579c7f0d781289eed7db5ba44b3d837e5ce4251f12593137a5c"
+        },
+        {
+          "kind": "event",
+          "name": "RedeemRequested",
+          "sha256": "a686535089365cee14bac5d893a440dd880911b5e9b5a1c8bfd579a3e1c25c74"
+        },
+        {
+          "kind": "event",
+          "name": "RedeemSettled",
+          "sha256": "6ea387643b1948ecaf435c6299002ee29cc0cd497f68f994b37abe52473ab654"
+        },
+        {
+          "kind": "event",
           "name": "RetiredSweep",
           "sha256": "834df83d93cbbcf7ad06fb889d465a2ae1c49f2801d3ebd52ba365b5ceb30a78"
         },
@@ -931,6 +1091,16 @@
           "kind": "event",
           "name": "TradeAuthorized",
           "sha256": "dac77b2634187734775f0c065f17189bcd328280ba47b9c8b8e6e8d98812ad71"
+        },
+        {
+          "kind": "event",
+          "name": "VenueImpaired",
+          "sha256": "8aeaf540c70452796533db708de29e7769387561a4e4eb70ef654dced719064c"
+        },
+        {
+          "kind": "event",
+          "name": "WiringAccepted",
+          "sha256": "6625707d32dc5847ce2162dca3d28c5cf623799440301cfd4013af982661076a"
         },
         {
           "kind": "event",
@@ -954,8 +1124,13 @@
         },
         {
           "kind": "event",
+          "name": "YieldRebalanced",
+          "sha256": "46ca44f56bbdf4a88c69ab1221fdb4855b45b349465a0db2e9e867cf34e6606b"
+        },
+        {
+          "kind": "event",
           "name": "YieldRecalled",
-          "sha256": "7ee1308b201402f8b5784f993ab1542cb00e0dadcbf0224890952c5dc46648dc"
+          "sha256": "b7abc2788c520133b3c1d8f11b813aca97b2ee19c3fac63ad5e58a4c9b625e11"
         },
         {
           "kind": "event",
@@ -969,13 +1144,28 @@
         },
         {
           "kind": "function",
+          "name": "accept_admin",
+          "sha256": "b5bcb7c09d7068cb74e6b9adf925177b101e3fae5bc088ed3d3ac19f9ea68bc7"
+        },
+        {
+          "kind": "function",
+          "name": "accept_market_core_role",
+          "sha256": "3dc0fdaaba6f9b1f19ddb33bbfa32087c1059dda07534ca06fffec40906b95e0"
+        },
+        {
+          "kind": "function",
           "name": "accept_predecessor",
           "sha256": "28ae4ca7aa4a3a14a1a9ca1e88b6ec7d84850f75f3d05918b59d0e7225351081"
         },
         {
           "kind": "function",
           "name": "acknowledge_drawdown",
-          "sha256": "e07696fc7017f7331ac5dc32ee8c9d1d312bd3c2d75ac32ec90305d14e2771df"
+          "sha256": "57fa3d335a0f55b4fa90aa31d420c3f8e0f7eaa73ce4b4e1f58e73ebe9e87c78"
+        },
+        {
+          "kind": "function",
+          "name": "admin",
+          "sha256": "5063ad2b063ca69155432532c2062ec526976fa9790e91f78eae8b9d38f369d5"
         },
         {
           "kind": "function",
@@ -1005,7 +1195,7 @@
         {
           "kind": "function",
           "name": "agent_count",
-          "sha256": "c595a406d04eb7cc6df8396b157941ac50d2a968cacf6a2e600f5e89482e9f68"
+          "sha256": "7602efd33537375d7da1a136692007c46951eb05fb6a1cc7a7e541b3f42bf577"
         },
         {
           "kind": "function",
@@ -1049,8 +1239,8 @@
         },
         {
           "kind": "function",
-          "name": "allocate_to_yield",
-          "sha256": "195dd92103fbb4031bd2ec7de178c40627856d2cfbf440a099a6769e2aed5b8d"
+          "name": "allowed",
+          "sha256": "f19d5fc6f36d36acc86c622c8a15e3a64ade4b38c6fd3f23b58bcd276f8c2fd9"
         },
         {
           "kind": "function",
@@ -1074,6 +1264,11 @@
         },
         {
           "kind": "function",
+          "name": "cancel_admin_transfer",
+          "sha256": "8d107215409520b82eb7db480d8f661d12e57c28fb5d7c6ce4c97ec3a5bbafbe"
+        },
+        {
+          "kind": "function",
           "name": "cancel_agent",
           "sha256": "125d6f07da186ab3d20d485f345c03c03791ef285a5980ab59f4431dba7c8e9a"
         },
@@ -1089,6 +1284,16 @@
         },
         {
           "kind": "function",
+          "name": "cancel_deposit",
+          "sha256": "7e65b9760c8637966ac8cd9327ece27e6fbfc5df1fc6f10cd003c19798661a75"
+        },
+        {
+          "kind": "function",
+          "name": "cancel_liquidity_policy",
+          "sha256": "646487d44e09b013738338cc74af5422f46789602529b5a0acda46a35387e59f"
+        },
+        {
+          "kind": "function",
           "name": "cancel_max_mark_age",
           "sha256": "e22f2def897b62acc3a0a378a6defb96593cba9b577ac6fe44d23286604b12eb"
         },
@@ -1099,8 +1304,18 @@
         },
         {
           "kind": "function",
+          "name": "cancel_op",
+          "sha256": "35851dd174f071f7a5a94c1888fbe705620aa768870d5affb82ea6f0b83b9ae3"
+        },
+        {
+          "kind": "function",
           "name": "cancel_price_policy",
           "sha256": "86f2e3fdbbb6394dee736118ca92f3df90fa595929562f7f189037fac9fb8798"
+        },
+        {
+          "kind": "function",
+          "name": "cancel_redeem",
+          "sha256": "15af79aaa5ef3c8a71e11553ea743a72c851e296f91695082b3dcc135a129177"
         },
         {
           "kind": "function",
@@ -1125,12 +1340,17 @@
         {
           "kind": "function",
           "name": "claim_pool_remainders",
-          "sha256": "60201c27c015e29ee38ada8b333b4aeebfb1852378aab3ef5761fa0940c0cc82"
+          "sha256": "61204a21d2e97c08d6b8e4b4a61efdafc51839cc98fdbf394395c706901f1da2"
         },
         {
           "kind": "function",
           "name": "claim_withdraw",
           "sha256": "e27038b56c815f46b5eb750529fb99ac10e8eaed02fc289ffb6302bb97c5bd75"
+        },
+        {
+          "kind": "function",
+          "name": "clear_impairment",
+          "sha256": "787e32f2c45317edc19cfa25e82a34ba029bb930702f6ed44b9306a03f5a8f91"
         },
         {
           "kind": "function",
@@ -1184,6 +1404,21 @@
         },
         {
           "kind": "function",
+          "name": "data_budget",
+          "sha256": "e647017393f08155217003660c0ef9e1f080b9e33babc6f88722b96bc0a6412c"
+        },
+        {
+          "kind": "function",
+          "name": "data_spend_usage",
+          "sha256": "93df839a5ad4a203d58ada718252e4f38c42722272a0052e0cd0157817076226"
+        },
+        {
+          "kind": "function",
+          "name": "declare_emergency",
+          "sha256": "2820ec4d73eaab4435361561c14d9ab868fcef68e2302ba8a6abd2b115be1a52"
+        },
+        {
+          "kind": "function",
           "name": "deposit",
           "sha256": "84978f3e54317fc89d3deb481667a13c85b51fdc524038291f6840a2f5d3533a"
         },
@@ -1204,8 +1439,23 @@
         },
         {
           "kind": "function",
+          "name": "enable_epoch_pricing",
+          "sha256": "4222c279919ee94e04159f697f1887a5b2520eb1f6f33108841efc0784c2bbe5"
+        },
+        {
+          "kind": "function",
+          "name": "end_emergency",
+          "sha256": "b700348366b21f49b70a79f6945a41fca936b631e4bc3a43c673de8fc5b4ec1b"
+        },
+        {
+          "kind": "function",
           "name": "epoch",
           "sha256": "52519168a2b1a32e325d10b5df1bdd6986bd4604f2ab863de93da9a358c108e3"
+        },
+        {
+          "kind": "function",
+          "name": "epoch_migration_status",
+          "sha256": "74e44bd068db5ab3aaca3317f0f25fd801630c55cb24012008db03cd66358073"
         },
         {
           "kind": "function",
@@ -1220,7 +1470,7 @@
         {
           "kind": "function",
           "name": "execute_config",
-          "sha256": "289c99d24175b3590e4fbf553671dd5d0d4442fef1ddb8822f9d929824898093"
+          "sha256": "56ba13a955f665fd1c4fcf17099fe58bc4f337d874dcf4e828ce23e973d5665c"
         },
         {
           "kind": "function",
@@ -1229,8 +1479,18 @@
         },
         {
           "kind": "function",
+          "name": "execute_liquidity_policy",
+          "sha256": "5a030ac439cd26dc6562a46cb6e0f03daa433f6bb3ebb18e662490d648f109f1"
+        },
+        {
+          "kind": "function",
           "name": "execute_max_mark_age",
           "sha256": "17f00af602a5d76cf8dbb82c05537c6a66254b5272e68763ced28fa7ae8cf5a2"
+        },
+        {
+          "kind": "function",
+          "name": "execute_op",
+          "sha256": "abbadd61c04db226122b7e55fa1cb212ef6f9574b44cd28a0558a58c1afcedc4"
         },
         {
           "kind": "function",
@@ -1250,7 +1510,7 @@
         {
           "kind": "function",
           "name": "fund_data_spend",
-          "sha256": "95ba5876527a8f5b70f3cacda991be86bc0b1fa70b8f129de6062941f2661ba0"
+          "sha256": "3c36438d93e9fa8780cf29d9472706f67fe04cf3001e411622472dbed9a7d07d"
         },
         {
           "kind": "function",
@@ -1309,6 +1569,16 @@
         },
         {
           "kind": "function",
+          "name": "liquidity_policy",
+          "sha256": "68e750dee16ecb607f4e750bc4a87612bae41970491483672820da508699523b"
+        },
+        {
+          "kind": "function",
+          "name": "market_core",
+          "sha256": "bb8be787ad7a59d2cb25f5b1834f9ef4fae49a852564f4bb2fa45074b91b25ef"
+        },
+        {
+          "kind": "function",
           "name": "market_pnl",
           "sha256": "49edfc05b6416aa302aee7165f23ea8fb3f56ba586e21724b5d3b376011d1725"
         },
@@ -1324,8 +1594,18 @@
         },
         {
           "kind": "function",
+          "name": "max_batch",
+          "sha256": "74034978ef421f4a6ae1dc96f2799a511a882da9244ac87be8571e21e87f8385"
+        },
+        {
+          "kind": "function",
           "name": "max_mark_age_ledgers",
           "sha256": "712e14f7a2224cfff93fac725482e433be541a4b0066c76224a77e69d8143ecf"
+        },
+        {
+          "kind": "function",
+          "name": "migrate_epochs",
+          "sha256": "cd0f9d6ee92fe1dc625727107d80207ba775db247aa22002abc899e9ae39307a"
         },
         {
           "kind": "function",
@@ -1344,6 +1624,11 @@
         },
         {
           "kind": "function",
+          "name": "migration_carried",
+          "sha256": "d9308d81a2651ef53224bea0b06b8ff0fe296ea520cf9c5de9879ae4149c6a2c"
+        },
+        {
+          "kind": "function",
           "name": "migration_state",
           "sha256": "961ce73e6943bc1bc0b0ef621740690c94992d2f18b623ac5cf0bf5dea88787d"
         },
@@ -1351,6 +1636,16 @@
           "kind": "function",
           "name": "migration_version",
           "sha256": "082f6ef93aa965b8e7854798faed2429638455dfb7e2b890e3bbea1def5bfe9b"
+        },
+        {
+          "kind": "function",
+          "name": "mode",
+          "sha256": "9ece9955a7946f3ae2d53bbfc77a24b18c4eb498ab343028d916e02f59fc56e1"
+        },
+        {
+          "kind": "function",
+          "name": "mode_state",
+          "sha256": "ce9da312a546f2bbf97004e2c35e6be62df059461d823a23cd01b5ef628223c3"
         },
         {
           "kind": "function",
@@ -1384,6 +1679,16 @@
         },
         {
           "kind": "function",
+          "name": "pause",
+          "sha256": "5e60ea00ccfd53e8d85bbd23616d40d88e4ae500169bd3aa6f2f7afaf9ed1f67"
+        },
+        {
+          "kind": "function",
+          "name": "pending_admin",
+          "sha256": "09a9461116c3ada172d0bcf0e851c76e9d3a4830c6f41b52e9034b8e98280b66"
+        },
+        {
+          "kind": "function",
           "name": "pending_agent",
           "sha256": "0973be517168194853dc86223ed40887fa7a1cd05e2845048ae0e4b6f1a5726c"
         },
@@ -1404,6 +1709,11 @@
         },
         {
           "kind": "function",
+          "name": "pending_op",
+          "sha256": "0203128c1a1bacbb2560a06021d0982676065dd6bb8f74ba0c1839fae984c398"
+        },
+        {
+          "kind": "function",
           "name": "pending_price_policy",
           "sha256": "8090c561d99058de0e8513d5f7a4006ca9eec8bb914b9c9417385a02a778b757"
         },
@@ -1419,8 +1729,18 @@
         },
         {
           "kind": "function",
+          "name": "propose_admin",
+          "sha256": "738b070587622e0302d74c2eedf661b233161215946cbcf79fb6c95f213de0e7"
+        },
+        {
+          "kind": "function",
           "name": "propose_config",
           "sha256": "5eac9d80f63274586151ef3ea0e7660a11d26bcd8d99fcd1ea9749a842ff0292"
+        },
+        {
+          "kind": "function",
+          "name": "propose_op",
+          "sha256": "8fa69e3e345430143ec40ea8d0e707325411ca0730be8ff98f4aa6994bcfbbab"
         },
         {
           "kind": "function",
@@ -1469,8 +1789,13 @@
         },
         {
           "kind": "function",
+          "name": "rebalance_yield",
+          "sha256": "4dbee9a949ec855546c45445f5ab34adca2f3886323a0d9097feca30921c8f88"
+        },
+        {
+          "kind": "function",
           "name": "recall_from_yield",
-          "sha256": "3b4aa6a9965b28075b9e5fde51e21187f1d32116388fc4e3616a4d25984ac9d9"
+          "sha256": "90e8388b706ddb8d01d269d1b3c14223e8a29c6d0ead8e0730f64f2750a7ee30"
         },
         {
           "kind": "function",
@@ -1484,13 +1809,18 @@
         },
         {
           "kind": "function",
+          "name": "reclaim_agent_slot",
+          "sha256": "aa469d2b92a21deb66a69079e2ea52093b3870c420ae2d38f8ac6a440ecf3f67"
+        },
+        {
+          "kind": "function",
           "name": "redeem",
           "sha256": "23e65cfee63939da73d926e0ed783e0904770dea2d0f2280cb8149db31c27e23"
         },
         {
           "kind": "function",
           "name": "redeem_many",
-          "sha256": "a10e47aac7eab687ae5b317764b583c19bba9e9abdaa53046cf058b48328a1d0"
+          "sha256": "e383708dd552eff7923ed910b0b2148002ec48ce5e34c1bea33038d3f4b85609"
         },
         {
           "kind": "function",
@@ -1504,13 +1834,23 @@
         },
         {
           "kind": "function",
+          "name": "request_deposit",
+          "sha256": "166fb1ead8083ec0673745eadf77c5ebee9901f71ed35128331e328839ef012b"
+        },
+        {
+          "kind": "function",
+          "name": "request_redeem",
+          "sha256": "fbdbe76e42facefb8343a79608925c7879a6dabc5768b4ffa9e140e3ab804c1f"
+        },
+        {
+          "kind": "function",
           "name": "request_withdraw",
           "sha256": "435155ac8d8868e0c1aa2b60091bac7d4b89cdbef81f5b065d7ce3addd16589d"
         },
         {
           "kind": "function",
-          "name": "reset_pnl_window",
-          "sha256": "3cef648d078634165710dc15391ed218a2e55e30356ef1f80b2dd8587af5d3f3"
+          "name": "resume_agents",
+          "sha256": "575b593fd40a2927e37aef6d543b6fc5661498527704e406bd95b67a10e27aef"
         },
         {
           "kind": "function",
@@ -1540,12 +1880,12 @@
         {
           "kind": "function",
           "name": "set_data_global_cap",
-          "sha256": "1cd19d9b3885a7807ba3ac156c9cc806e3cafd548ed88b8bf7cd6649d4fdecfb"
+          "sha256": "0a82f9208e208ad1249b6581fb12784e126b93f4e6e06407c60e0639b3245833"
         },
         {
           "kind": "function",
-          "name": "set_drawdown_config",
-          "sha256": "a815dedb892bdf89e7a521d26f1633723193d31ae522b251d014a691977df2ac"
+          "name": "set_liquidity_policy",
+          "sha256": "6949356c657ced84fbc642d3f6d5ac4e40d1eec6bc360d185af08e73ff86b5f3"
         },
         {
           "kind": "function",
@@ -1555,7 +1895,7 @@
         {
           "kind": "function",
           "name": "set_paused",
-          "sha256": "b9160639fdbaebbe261664bbb58d8dbba3ea1b6d3b9b6c28a20b55965a914407"
+          "sha256": "e5a7bc2205246aa299dbe5bd8a4b5dfa625a94e6c0de953937814f2927125dc5"
         },
         {
           "kind": "function",
@@ -1564,13 +1904,8 @@
         },
         {
           "kind": "function",
-          "name": "set_yield_venue",
-          "sha256": "e4412137c5ecb0431fa4b494e6794922c9059f142e330e22e95bebd72bf138dc"
-        },
-        {
-          "kind": "function",
           "name": "settle_deposit",
-          "sha256": "e311298638a11507b362b4b7fbda12142273a2616e180f725aab44a99ef5e801"
+          "sha256": "210a8840d00dc5ac09d318cf609c1e2f2f2df4618346380e30aba67cf48f0d42"
         },
         {
           "kind": "function",
@@ -1585,7 +1920,7 @@
         {
           "kind": "function",
           "name": "settle_redeem",
-          "sha256": "3ceb74e040ca70a873a89482f503d9a13abff8c9d05531a436eaf847cc5da0bb"
+          "sha256": "3321c3826ced88aa796843062183af24e9455588e1e2d7d6796c0cea27103df9"
         },
         {
           "kind": "function",
@@ -1614,6 +1949,11 @@
         },
         {
           "kind": "function",
+          "name": "trace_registry",
+          "sha256": "2ce4a48fe6475c2f7046665d1fb60b7811f239c55adab04df83fc282fb0845ba"
+        },
+        {
+          "kind": "function",
           "name": "transfer_shares",
           "sha256": "681300375dd531eb0d00c47b09c0822da25aac45176c697db770cc721af30849"
         },
@@ -1629,13 +1969,18 @@
         },
         {
           "kind": "function",
-          "name": "window_pnl",
-          "sha256": "82a39d8687af7b03a14b7059593cd84112161da6701206838b0a2560f8f34f7e"
+          "name": "unpause",
+          "sha256": "5bdf56d83f2686b1553124b35b0b64f132fca0ad420b2f85963a403930c8504f"
         },
         {
           "kind": "function",
-          "name": "withdraw",
-          "sha256": "8379d16ff45699a755ef8340317491d96b65e4bf595245a28cd39dcf44102236"
+          "name": "venue_health",
+          "sha256": "04431846064ecaf051828accc31beea0552b61f2d7a29bfaf51df4677a859ac0"
+        },
+        {
+          "kind": "function",
+          "name": "window_pnl",
+          "sha256": "82a39d8687af7b03a14b7059593cd84112161da6701206838b0a2560f8f34f7e"
         },
         {
           "kind": "function",
@@ -1684,6 +2029,11 @@
         },
         {
           "kind": "struct",
+          "name": "DataBudget",
+          "sha256": "2fb9eab519b61dda338f84bb79519e1fdba1f6025f26e40f2e79c289bb44a03e"
+        },
+        {
+          "kind": "struct",
           "name": "DisputableSignerConfig",
           "sha256": "7c2bf7bbeb1f69f3898d0f9fa8d1487c8cbc87a448251a9817174e7c7eb880e8"
         },
@@ -1714,6 +2064,11 @@
         },
         {
           "kind": "struct",
+          "name": "LiquidityPolicy",
+          "sha256": "3bd8d979383b590c475c0011031777cae18a655b931f4b5efa20d82424a862c6"
+        },
+        {
+          "kind": "struct",
           "name": "MarketPnl",
           "sha256": "d4d84d0a7031234a8f23c96a988119f618b0305c4eca1ee3bd71a54421f70ba2"
         },
@@ -1734,6 +2089,11 @@
         },
         {
           "kind": "struct",
+          "name": "ModeState",
+          "sha256": "1eb102242430febcfe082d2df0fb2e9081535fb42f1958f8eb4c561cd882d01a"
+        },
+        {
+          "kind": "struct",
           "name": "NavDetail",
           "sha256": "a71e49d65a7c736d53d471c31d8f37495cd08fae1d0da776082c7fa7fe26fcca"
         },
@@ -1746,6 +2106,16 @@
           "kind": "struct",
           "name": "OpenMarket",
           "sha256": "6605b70ef561abfdf465a7490ea3db27fb8c8dc83974f97f0bcaaa5efd42937e"
+        },
+        {
+          "kind": "struct",
+          "name": "PendingAdmin",
+          "sha256": "484cbbf005964794ec46f4edc31ca8d16468cc02a8db704f9c141d4026c55ecc"
+        },
+        {
+          "kind": "struct",
+          "name": "PendingAdminOp",
+          "sha256": "847d18d0717541ce9816a4e852faacd6645639da314d093cf73bbf992c99343d"
         },
         {
           "kind": "struct",
@@ -1804,6 +2174,11 @@
         },
         {
           "kind": "struct",
+          "name": "RebalanceReport",
+          "sha256": "f61ec920aa72509f903cc003eab6af623d05f94db1b6cd5a0d89771153db0545"
+        },
+        {
+          "kind": "struct",
           "name": "ResolutionSpecV2",
           "sha256": "be4c46679057a5634182a4d09d916ba032e759b6a4d6139661efcb2ad574adc0"
         },
@@ -1839,6 +2214,11 @@
         },
         {
           "kind": "struct",
+          "name": "VenueHealth",
+          "sha256": "4453825a1f196826c6dd2de2cb26ab08df4c491f8c7eb617fe8d80318d6d6659"
+        },
+        {
+          "kind": "struct",
           "name": "WeightedKey",
           "sha256": "ba9a2ffbdd5ba12fbcd04324b101b69bf1c23a4b751151cfe1092289155db75d"
         },
@@ -1851,6 +2231,11 @@
           "kind": "struct",
           "name": "WithdrawTicket",
           "sha256": "1607120f02bc6ad50eaf5ff2f0a5f89cc558925d49a143286db2448ae392838d"
+        },
+        {
+          "kind": "union",
+          "name": "AdminOp",
+          "sha256": "4c90bb1e9a093752a6b9570ddc0a222221a3640324709d3443584c15b8480d90"
         },
         {
           "kind": "union",
@@ -1876,6 +2261,16 @@
           "kind": "union",
           "name": "MigrationPhase",
           "sha256": "881946ab306809dcce738eb58101636d63bb510ebade2b7731fd0e623703d6bc"
+        },
+        {
+          "kind": "union",
+          "name": "Mode",
+          "sha256": "bfffbc35b00e1adbc903d9d5f6b61c4882683b578ba8b253b1bb67e8bc53168d"
+        },
+        {
+          "kind": "union",
+          "name": "Op",
+          "sha256": "2d4fbd2a04d1af3a1127e8521ce8271ab03dca69ea263092fee807cbdd8a2476"
         },
         {
           "kind": "union",
@@ -1912,13 +2307,13 @@
     "resolver": {
       "binding": "resolver.ts",
       "contractId": "CDDJU3PH6T3Z4O6EYLALXXB5XBFPYO2G5P5RBDEIZ7ZVN6V37OQSVYGR",
-      "specSha256": "e29c68c5fa640866476f87a1e94cb82658c8cc1fda9bc09e251c648346b0d2cc",
+      "specSha256": "c10f2b0244391b7230647b2d47b7ea97e48caa25162c0ecb6a9bc13ff4f8305a",
       "expectedWasmHash": null,
       "entries": [
         {
           "kind": "error",
           "name": "Error",
-          "sha256": "8a80c6e8def7f02d972a697a39785e8925759bce4a4b6bbaa2cc16cd0eb54bde"
+          "sha256": "de209f9090d9fd8f9b36f5d8e71a8f59dd80ce0169c09470917aad804d9b3a60"
         },
         {
           "kind": "event",
@@ -1949,6 +2344,11 @@
           "kind": "event",
           "name": "BountyPaid",
           "sha256": "19268aceafa585e25eb764e4a39b8e614deae0d03daf1ea2a5489bf8b178bc4a"
+        },
+        {
+          "kind": "event",
+          "name": "BountyRefundable",
+          "sha256": "12d54ffe01efdd7e25f5be5eadb55d66d744643f2d0ef25b5f6894ad0680d2e7"
         },
         {
           "kind": "event",
@@ -2147,6 +2547,16 @@
         },
         {
           "kind": "function",
+          "name": "bounty_pool",
+          "sha256": "b99d5e89f715dfe378c156414dcce686d7fd394a1530cb6c6db38df4901056c6"
+        },
+        {
+          "kind": "function",
+          "name": "bounty_share",
+          "sha256": "4df0ffcd6b824c8d80e7ce970e231bb3fe6c8f52b61e8aec3825d5ff8e3e9913"
+        },
+        {
+          "kind": "function",
           "name": "cancel_admin_transfer",
           "sha256": "afcba60cf6cc7ce612503880429e760cf8f18e3aeeb66d36462145d027cb0d3b"
         },
@@ -2263,7 +2673,7 @@
         {
           "kind": "function",
           "name": "fund_bounty",
-          "sha256": "c8953f5cbe8fc5d71c47a0232a535b11a1992d286b92127870a854ce16046a36"
+          "sha256": "a9346eca00f341fcef543e55bd7b526b9468b32ce5137a24be24d0789bb78041"
         },
         {
           "kind": "function",
@@ -2353,7 +2763,7 @@
         {
           "kind": "function",
           "name": "reclaim_bounty",
-          "sha256": "7abf7f971efa16716353c3a1d1969b6cd8e9ced37b687325549e844c68a57d6a"
+          "sha256": "07231509be7068fda618c3e3f57ad55ded9b3c7b3589546ea8d03927f0f721bf"
         },
         {
           "kind": "function",
@@ -2537,6 +2947,11 @@
         },
         {
           "kind": "struct",
+          "name": "BountyPool",
+          "sha256": "a8838791e0b13f3a436d1e329203b81a8232042f0fcd840c6b4393275a865875"
+        },
+        {
+          "kind": "struct",
           "name": "Committee",
           "sha256": "e2afee7c4e654d27e09e9bca08efc98cb7f9e54006c5e0be5f0aa5af92337306"
         },
@@ -2642,6 +3057,11 @@
         },
         {
           "kind": "union",
+          "name": "BountyStatus",
+          "sha256": "f2fa61b62c66fad5bfd88164db8b03d1f6e4be19cad3eb1e3104e4d523ed2754"
+        },
+        {
+          "kind": "union",
           "name": "Escalation",
           "sha256": "e8fc4399cb9635272c81b57710a4cad59cd6c43afc3cf0137e4f3d1ce72d1ddd"
         },
@@ -2735,13 +3155,13 @@
     "reasoningRegistry": {
       "binding": "reasoning-registry.ts",
       "contractId": "CAFEED35XICK4OXIEXQDS6KTTBUA2LDNW3EXEUGTNMN54DY5ANETCH6M",
-      "specSha256": "afcaf12744515f5a4f98db25a7253e87cf29fd9ff27985b2e6212b3c83b3628d",
+      "specSha256": "866aebafd334bca13ebcaabacafd296660f3993e68cb766eca845e49ef92c1a5",
       "expectedWasmHash": null,
       "entries": [
         {
           "kind": "error",
           "name": "Error",
-          "sha256": "b036499577888080e8f5b9e8d0eb53b3facb9fd7f7b3c406fffce53f816586b9"
+          "sha256": "33cd7e39cf219de0c7514ba8fbb42c881ee0033ac9ae6bb337199ab21bd6110b"
         },
         {
           "kind": "event",
@@ -2975,6 +3395,11 @@
         },
         {
           "kind": "function",
+          "name": "consume_trace_for",
+          "sha256": "b776438e8b36c686f099842c8d88c5c5a5649fd49bc7730782e0e6e8cd61118e"
+        },
+        {
+          "kind": "function",
           "name": "extend_agent",
           "sha256": "eb54bb6a833fecba31fe41a331f8d840665ee27479ba6a1a2c6b5b67c1d0a0c6"
         },
@@ -3150,6 +3575,11 @@
         },
         {
           "kind": "function",
+          "name": "publish_chained_decision_trace",
+          "sha256": "0d8d357c0a3f6dd21eaa236f44ee190c7cec2f50f2808e34a7c25dbd117884d5"
+        },
+        {
+          "kind": "function",
           "name": "publish_chained_trace",
           "sha256": "b6a16cfbe495d634a64eee6d42d1f30b600c574597d31005f7a8e3c4da0d5261"
         },
@@ -3157,6 +3587,11 @@
           "kind": "function",
           "name": "publish_chained_trace_signed",
           "sha256": "277a9ae918210bc19d0a23d8a821e3e162b029ba5a969f0b147d96aaab70eea0"
+        },
+        {
+          "kind": "function",
+          "name": "publish_decision_trace",
+          "sha256": "fc9deb647abedd0c9d4ba6b7f6e2a418879778ccdbb78323ebfca1149e12be21"
         },
         {
           "kind": "function",
@@ -3382,6 +3817,11 @@
           "kind": "struct",
           "name": "TraceCommit",
           "sha256": "7e9a9807bf9eeb2adc87d99aafa7dd9837e0a1f8ca68706a12c7ceff971184c7"
+        },
+        {
+          "kind": "struct",
+          "name": "TraceConsumeInfo",
+          "sha256": "0777ba4bab6a58e6686e43f6948c35bd03f87908a99ef439bcb649cd3923ef84"
         },
         {
           "kind": "struct",

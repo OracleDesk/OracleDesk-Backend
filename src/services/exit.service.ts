@@ -42,6 +42,7 @@ import type { Market as OnChainMarket } from '../generated/market-core';
 import {
   Outcomes,
   agentSell,
+  agentSellTraced,
   closeTrade,
   getBreakerConfig,
   getBreakerState,
@@ -55,6 +56,9 @@ import { AgentPausedError } from './agent-controls.service';
 import crypto from 'node:crypto';
 import { ExitTraceDocV1 } from '../schemas/trace';
 import { exitTraceAction } from '../lib/trace-actions';
+import { decisionHashSell } from '../lib/decision-hash';
+import { planTradeBacking } from './trace-policy.service';
+import { publishDecisionTraceInline } from './trace-publish.service';
 
 /** Remaining shares at or below this are dust: the position counts as closed. */
 export const DUST_SHARES = 1_000n;
@@ -713,16 +717,36 @@ export async function exitPosition(
     });
 
     try {
-      const result = await agentSell(
-        {
-          market_id: onChainMarketId,
-          outcome: outcomeValue(outcome),
-          collateral_out: plan.collateralOut,
-          max_shares_in: plan.maxSharesIn,
-        },
-        undefined,
-        { kind: 'trade.sell', refId: row.id },
-      );
+      const backing = await planTradeBacking('TRADER').catch(() => 'untraced' as const);
+      let result: Awaited<ReturnType<typeof agentSell>>;
+      if (backing === 'traced' && mode === 'live') {
+        const traceId = crypto.randomUUID();
+        const deadline = BigInt(Math.floor(Date.now() / 1000) + config.TRADE_DECISION_TTL_SECONDS);
+        const limitPriceBps = Math.max(1, Math.min(10_000, priceBpsFromRaw(plan.collateralOut, plan.maxSharesIn) ?? 1));
+        const decisionHash = decisionHashSell({ marketId: onChainMarketId, outcome, collateral: plan.collateralOut, bound: plan.maxSharesIn, limitPriceBps, deadline });
+        const probability = (position.markPriceBps ?? 5_000) / 10_000;
+        await prisma.reasoningTrace.create({ data: {
+          id: traceId, marketId: position.marketId, agentType: 'TRADER', decisionType: 'EXIT',
+          sourcesUsed: [{ source: 'position_exit', weight: 1, signal: opts.reason }],
+          probabilityEstimate: probability, marketProbability: probability, edge: 0,
+          confidenceInterval: { lower: probability, upper: probability }, previewSources: [{ source: 'position_exit', signal: opts.reason }],
+        } });
+        await prisma.positionExit.update({ where: { id: row.id }, data: { traceId } });
+        const confirmedTraceId = await publishDecisionTraceInline({
+          traceId,
+          payload: { schemaVersion: 2, kind: 'oracledesk.trace.exit-decision', traceId, agentType: 'TRADER',
+            market: { backendId: position.marketId, onChainId: onChainMarketId.toString() }, reason: opts.reason },
+          action: exitTraceAction(outcome), marketId: onChainMarketId, decisionHash,
+          frozen: { collateralIn: plan.collateralOut, minSharesOut: plan.maxSharesIn, limitPriceBps, deadline },
+        });
+        if (confirmedTraceId === null) throw new ExitError('TRACE_NOT_CONFIRMED', 'Exit decision trace was not confirmed');
+        result = await agentSellTraced({ market_id: onChainMarketId, outcome: outcomeValue(outcome), collateral_out: plan.collateralOut,
+          max_shares_in: plan.maxSharesIn, limit_price_bps: limitPriceBps, deadline, trace_id: confirmedTraceId }, undefined,
+        { kind: 'trade.sell', refId: row.id });
+      } else {
+        result = await agentSell({ market_id: onChainMarketId, outcome: outcomeValue(outcome), collateral_out: plan.collateralOut,
+          max_shares_in: plan.maxSharesIn }, undefined, { kind: 'trade.sell', refId: row.id });
+      }
       if (result.txHash) {
         await markExecutionReportOutcome({
           positionExitId: row.id,

@@ -16,7 +16,6 @@ import { defaultDeps, runReconciliation } from '../services/market-reconciler.se
 import { runMoneyAudit } from '../services/money-audit/run';
 import { v4 as uuidv4 } from 'uuid';
 import { prisma } from '../lib/prisma';
-import { AgentDecisionKind, AgentDecisionReason, AgentType, TraceAuditStatus } from '@prisma/client';
 import { runTraceAudit } from '../services/trace-audit.service';
 import { sendError } from '../utils/response.util';
 import { logger } from '../lib/logger';
@@ -67,6 +66,12 @@ import {
 } from '../services/treasury-ops.service';
 import { outboxActionSchema, outboxIdSchema, outboxListQuerySchema } from '../validators/admin.validator';
 import { abandon, listOutbox, outboxDetail, recoverNow, rerunHandler } from '../services/outbox-admin.service';
+import { acknowledgeSpecDrift } from '../services/stellar/spec-monitor';
+import { getExecutionQualitySummary } from '../services/execution-quality.service';
+import { getPriceMarketsHealthOverview } from '../services/price-feed-monitor.service';
+
+const TRACE_AUDIT_STATUSES = ['VERIFIED', 'HASH_MISMATCH', 'UNAVAILABLE', 'UNKNOWN_TO_BACKEND', 'WRONG_MARKET', 'UNLINKED_IN_DB', 'NOT_ON_CHAIN', 'FOREIGN_AGENT', 'ARCHIVED', 'SIGNATURE_INVALID', 'UNSIGNED', 'FOREIGN_COPY', 'FOREIGN_RUNTIME', 'SCHEMA_INVALID'] as const;
+type TraceAuditStatus = (typeof TRACE_AUDIT_STATUSES)[number];
 
 function actor(req: Request): string {
   if (!req.user) throw new AppError(401, 'UNAUTHORIZED', 'Authentication required');
@@ -245,10 +250,10 @@ export async function getTraceAuditSummary(req: Request, res: Response): Promise
 
   let validStatus: TraceAuditStatus | undefined;
   if (statusParam) {
-    if (Object.values(TraceAuditStatus).includes(statusParam as TraceAuditStatus)) {
+    if ((TRACE_AUDIT_STATUSES as readonly string[]).includes(statusParam)) {
       validStatus = statusParam as TraceAuditStatus;
     } else {
-      sendError(res, 400, 'INVALID_STATUS', `Status must be one of: ${Object.values(TraceAuditStatus).join(', ')}`);
+      sendError(res, 400, 'INVALID_STATUS', `Status must be one of: ${TRACE_AUDIT_STATUSES.join(', ')}`);
       return;
     }
   }
@@ -264,7 +269,7 @@ export async function getTraceAuditSummary(req: Request, res: Response): Promise
     prisma.traceAudit.findMany({
       where: validStatus
         ? { status: validStatus }
-        : { status: { not: TraceAuditStatus.VERIFIED } },
+        : { status: { not: 'VERIFIED' } },
       skip,
       take: limit,
       orderBy: { checkedAt: 'desc' },
@@ -272,12 +277,12 @@ export async function getTraceAuditSummary(req: Request, res: Response): Promise
     prisma.traceAudit.count({
       where: validStatus
         ? { status: validStatus }
-        : { status: { not: TraceAuditStatus.VERIFIED } },
+        : { status: { not: 'VERIFIED' } },
     }),
   ]);
 
   const counts: Record<string, number> = {};
-  for (const status of Object.values(TraceAuditStatus)) {
+  for (const status of TRACE_AUDIT_STATUSES) {
     counts[status] = 0;
   }
   for (const g of countsGroup) {
@@ -710,4 +715,68 @@ export async function revokeSubscription(req: Request, res: Response): Promise<v
   const revokedTokens = await revokeSubscriptionEntitlements(id, parsed.data.reason);
   logger.info({ subscriptionId: id, actor: actor(req), reason: parsed.data.reason, revokedTokens }, 'Subscription revoked by admin');
   sendSuccess(res, { id, status: 'REVOKED', revokedTokens });
+}
+
+export async function getAgentDecisions(req: Request, res: Response): Promise<void> {
+  const query = z.object({ agent: z.string().optional(), kind: z.string().optional(), marketId: z.string().optional(), cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
+  let cursorAt: Date | null = null;
+  let cursorId: string | null = null;
+  if (query.cursor) {
+    try { const raw = JSON.parse(Buffer.from(query.cursor, 'base64url').toString()) as { at: string; id: string }; cursorAt = new Date(raw.at); cursorId = raw.id; }
+    catch { throw new AppError(400, 'INVALID_CURSOR', 'Invalid agent decision cursor'); }
+  }
+  const agent = query.agent ?? null;
+  const kind = query.kind ?? null;
+  const marketId = query.marketId ?? null;
+  const rows = await prisma.$queryRaw<Array<Record<string, unknown>>>`
+    SELECT * FROM agent_decisions
+    WHERE (${agent}::text IS NULL OR "agentType"::text = ${agent})
+      AND (${kind}::text IS NULL OR kind::text = ${kind})
+      AND (${marketId}::text IS NULL OR "marketId" = ${marketId})
+      AND (${cursorAt}::timestamptz IS NULL OR ("createdAt", id) < (${cursorAt}, ${cursorId}::text))
+    ORDER BY "createdAt" DESC, id DESC LIMIT ${query.limit + 1}`;
+  const hasMore = rows.length > query.limit;
+  const page = rows.slice(0, query.limit);
+  const tail = page[page.length - 1];
+  const cursor = hasMore && tail ? Buffer.from(JSON.stringify({ at: (tail.createdAt as Date).toISOString(), id: tail.id })).toString('base64url') : null;
+  sendSuccess(res, { rows: page, nextCursor: cursor });
+}
+
+export async function getAgentDecisionCycles(_req: Request, res: Response): Promise<void> {
+  const rows = await prisma.$queryRaw<Array<Record<string, unknown>>>`
+    SELECT "cycleId", count(*)::int AS "decisionCount", min("createdAt") AS "startedAt", max("createdAt") AS "lastAt"
+    FROM agent_decisions WHERE "cycleId" IS NOT NULL GROUP BY "cycleId" ORDER BY max("createdAt") DESC LIMIT 100`;
+  sendSuccess(res, rows);
+}
+
+export async function getAgentDecisionCycleFunnel(req: Request, res: Response): Promise<void> {
+  const cycleId = String(req.params.cycleId);
+  const rows = await prisma.$queryRaw<Array<{ stage: string; count: number }>>`
+    SELECT kind::text AS stage, count(*)::int AS count FROM agent_decisions WHERE "cycleId" = ${cycleId} GROUP BY kind`;
+  sendSuccess(res, { cycleId, stages: rows });
+}
+
+export async function getCronRuns(req: Request, res: Response): Promise<void> {
+  const job = String(req.params.job);
+  const { page, limit, skip } = parsePagination(req.query as Record<string, unknown>);
+  const [rows, total] = await Promise.all([
+    prisma.$queryRaw<Array<Record<string, unknown>>>`SELECT * FROM cron_runs WHERE job = ${job} ORDER BY "startedAt" DESC, id DESC LIMIT ${limit} OFFSET ${skip}`,
+    prisma.$queryRaw<Array<{ count: bigint }>>`SELECT count(*) AS count FROM cron_runs WHERE job = ${job}`,
+  ]);
+  sendSuccess(res, rows, 200, buildPaginationMeta(page, limit, Number(total[0]?.count ?? 0)) as any);
+}
+
+export async function getExecutionQuality(req: Request, res: Response): Promise<void> {
+  const windowDays = z.coerce.number().int().min(1).max(365).default(30).parse(req.query.windowDays ?? 30);
+  sendSuccess(res, await getExecutionQualitySummary({ windowDays }));
+}
+
+export async function getPriceMarketsHealth(_req: Request, res: Response): Promise<void> {
+  sendSuccess(res, await getPriceMarketsHealthOverview());
+}
+
+export async function ackSpecCompat(req: Request, res: Response): Promise<void> {
+  const result = await acknowledgeSpecDrift(actor(req));
+  await prisma.adminAuditLog.create({ data: { actor: actor(req), action: 'spec_compat.ack', target: 'chain', metadata: { cleared: result.cleared } } });
+  sendSuccess(res, result);
 }

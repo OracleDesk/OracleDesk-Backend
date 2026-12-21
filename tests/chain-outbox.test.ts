@@ -327,6 +327,18 @@ test('an indexed event with a matching txHash triggers recovery (recoverByTxHash
   });
 });
 
+test('indexer landing evidence prevents expiry while RPC is lagging', async () => {
+  const outbox = await load();
+  const store = memoryStore();
+  const row = store.seed({ kind: 'test.kind', status: 'SUBMITTED', hash: '34'.repeat(32), maxTime: BigInt(NOW_SECS - 100) });
+  const result = await outbox.recoverByTxHash(row.hash!, { ledger: 77 }, { server: fakeServer({ [row.hash!]: { status: 'NOT_FOUND' } }) as never, store, now: () => NOW_SECS });
+  assert.equal(result, 'evidence-recorded');
+  assert.equal(store.rows.get(row.id)?.landedEvidenceLedger, 77);
+  const stats = await outbox.recoverRow(store.rows.get(row.id)!, { server: fakeServer({ [row.hash!]: { status: 'NOT_FOUND' } }) as never, store, now: () => NOW_SECS });
+  assert.equal(stats.expired, 0);
+  assert.equal(store.rows.get(row.id)?.status, 'SUBMITTED');
+});
+
 test('market.create handler links once and never overwrites a different onChainMarketId', async () => {
   const outbox = await load();
   const { handleMarketCreateOutcome } = await import('../src/services/market-chain.service');

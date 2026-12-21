@@ -29,6 +29,7 @@ import { now as clockNow } from '../lib/clock';
 import { callLLMStructured } from '../lib/llm';
 import { LlmBudgetExceeded } from '../lib/llm-budget';
 import { currentContext } from '../lib/context';
+import { writeAgentLog } from '../lib/agent-log';
 import { defineStructured } from '../lib/llm-schema';
 import { forecastV1, getPrompt, type ForecastVars, type PromptDef } from '../lib/prompts';
 import { canonicalJson, sha256Hex, verifyTraceHash } from '../utils/hash.util';
@@ -280,7 +281,7 @@ export function buildForecastPrompt(
   input: ForecastInput,
   promptDef: PromptDef<ForecastVars> = forecastV1,
   fixedNonce?: string,
-): { system: string; user: string; citations: Record<string, string | undefined> } {
+): { system: string; user: string; citations: Record<string, string | undefined>; sent: CitationSource[]; quarantinedIds: string[] } {
   const sanitized = input.signals.map((s, i) => ({
     ...sanitizeSignal({
       source: s.source,
@@ -307,6 +308,14 @@ export function buildForecastPrompt(
     questionDocBlock: doc ? `QUESTION DOCUMENT (pinned, hash-verified):\n${doc}` : 'QUESTION DOCUMENT: none available.',
     signalsBlock: clean.length > 0 ? renderUntrustedBlock(clean, 'untrusted_signals', fixedNonce) : '(no relevant signals)',
   });
+  const sent: CitationSource[] = clean.map((s) => ({
+    promptId: s.id,
+    signalId: citations[s.id] ?? null,
+    source: s.source,
+    title: s.title,
+    url: s.url ?? null,
+  }));
+  const quarantinedIds = quarantined.map((s) => s.id);
   return { system, user, citations, sent, quarantinedIds };
 }
 
@@ -353,7 +362,10 @@ export function llmForecaster(
   return {
     name: 'llm',
     async forecast(input) {
-      const { system, user, citations } = buildForecastPrompt(input, promptDef);
+      const { system, user, citations, sent, quarantinedIds } = buildForecastPrompt(input, promptDef);
+      const signalHashes = input.signals.map((signal) => sha256Hex(canonicalJson(signal)));
+      const allProvenance: LlmProvenance[] = [];
+      const accepted: Array<{ value: LlmForecastOutput; model: string; provenance: LlmProvenance; rejectedAdjustments: RejectedAdjustment[]; citedSignalIds: string[] }> = [];
       const outputs: Array<{ value: LlmForecastOutput; model: string; provenance: LlmProvenance }> = [];
       for (let i = 0; i < samples; i++) {
         if (input.signal?.aborted) return null;

@@ -16,6 +16,7 @@ import type { ResolutionSpecJson } from '../lib/resolution-spec';
  */
 export function startPriceResolutionCron(): void {
   scheduleJob('price-resolution', async () => {
+    const now = new Date();
     const revealed = await revealPendingSpecs();
     const candidates = await prisma.market.findMany({
       where: {
@@ -44,6 +45,7 @@ export function startPriceResolutionCron(): void {
 
 /** Reveals any live price market whose resolver state is still Unconfigured. */
 async function revealPendingSpecs(): Promise<number> {
+  const now = new Date();
   const markets = await prisma.market.findMany({
     where: {
       status: 'ACTIVE',

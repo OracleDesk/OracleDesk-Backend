@@ -755,6 +755,7 @@ model ReasoningTrace {
   onChainTraceId       BigInt?             @unique
   /// CHECK: reasoning_traces_publish_tx_hash_format (publishTxHash IS NULL OR 64 hex chars)
   publishTxHash        String?
+  commits              TraceCommit[]
   /// CHECK: reasoning_traces_publish_inner_tx_hash_format (publishInnerTxHash IS NULL OR 64 hex chars)
   /// Inner (pre-fee-bump) hash of the publish transaction (#38).
   publishInnerTxHash   String?
@@ -1491,6 +1492,8 @@ model TracePublication {
   id               String                 @id @default(uuid())
   traceId          String                 @unique
   action           String
+  mode             String                 @default("publish")
+  decisionAbandoned Boolean                @default(false)
   /// Exact trace document; pinned bytes = canonicalBytes(payload). Null only
   /// for backfilled rows whose trace was already pinned.
   payload          Json?
@@ -1685,6 +1688,8 @@ model ChainTransaction {
   feeBumpEnvelopes Json?
   /// The hash that actually executed on chain (outer when bumped).
   landedHash       String?
+  /// Ledger of an indexed event proving landing while RPC returned NOT_FOUND.
+  landedEvidenceLedger Int? @map("landed_evidence_ledger")
   bumpAttempts     Int           @default(0)
   attempts         Int           @default(0)
   error            String?
