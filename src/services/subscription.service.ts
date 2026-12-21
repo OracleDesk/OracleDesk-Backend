@@ -13,7 +13,7 @@ import { config } from '../config';
 import { currentPrice, formatPrice as formatScheduledPrice, priceAt, upcomingChange } from './pricing';
 import { CONTRACTS, PAYMENTS_RECIPIENT } from '../config/contracts';
 import { decimalToBigint, formatUsdc, toDisplayUsdc } from '../lib/amounts';
-import { selectClaimableTransfers, verifyUsdcTransfer } from './payment-verification.service';
+import { evaluateTransfer, getTxFacts, selectClaimableTransfers } from './payment-verification.service';
 import { claimTransferEvents } from './payment-claims.service';
 import { issueReceiptInTx } from './receipt.service';
 import { AppError } from '../middlewares/error.middleware';
@@ -776,7 +776,7 @@ export async function recordPayment(params: {
         const existing = await existingClaimResult(tx, txHash, userId);
         if (existing) return { subscription: existing, transfer: null, replay: true };
 
-        const transfer = await verifyUsdcTransfer({
+        const transfer = evaluateTransfer(facts, {
           txHash,
           token:     CONTRACTS.usdc,
           from:      walletAddress,
