@@ -6,16 +6,14 @@
  * lock is held only for the check-and-reserve section — never around LLM calls,
  * embedding calls or chain I/O.
  */
-import { createHash, randomUUID } from 'crypto';
+import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { withAdvisoryLockWait } from '../lib/advisory-lock';
 import { config } from '../config';
 import { logger } from '../lib/logger';
-import { AppError } from '../lib/app-error';
 import { confirmDuplicate, findLexicalMatch, type DedupMatch } from './market.service';
 import { normalizeQuestion } from './embeddings.service';
-import { dedupTokensOf } from './market-policy';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -33,17 +31,6 @@ export interface ReserveInput {
 export type ReserveResult =
   | { ok: true; reservationId: string }
   | { ok: false; reason: 'committed-duplicate' | 'reserved'; match: DedupMatch; competingReservationId?: string };
-
-/**
- * The reservation is no longer HELD (expired, released or already committed),
- * so no market may be created under it (#493). Thrown inside the market
- * transaction, which rolls back the market row.
- */
-export class ReservationLostError extends AppError {
-  constructor(id: string, status: string | null) {
-    super(409, 'RESERVATION_LOST', `Reservation ${id} is ${status ?? 'missing'}; the market was not created`, { reservationId: id, status });
-  }
-}
 
 // Advisory lock key — distinctive prefix avoids hash collisions with other keys.
 const DEDUP_LOCK_KEY = 'oracledesk:market-dedup:global';
@@ -140,7 +127,10 @@ export async function reserveProposal(input: ReserveInput): Promise<ReserveResul
       }
 
       // Step 4: Re-check committed markets that arrived since checkStartedAt.
-      const recent = await lexicalCandidates(dedupTokensOf(proposal.market_question), 1, tx, checkStartedAt);
+      const recent = await tx.market.findMany({
+        where: { status: { in: ['PENDING', 'ACTIVE'] }, createdAt: { gt: checkStartedAt } },
+        select: { id: true, question: true, expiryTimestamp: true },
+      });
       for (const m of recent) {
         const hit = findLexicalMatch(proposal.market_question, [m.question]);
         if (hit) {
@@ -153,13 +143,12 @@ export async function reserveProposal(input: ReserveInput): Promise<ReserveResul
       const row = await tx.marketReservation.create({
         data: {
           cycleId,
-          id: randomUUID(),
           question: proposal.market_question,
           questionKey: questionKey(proposal.market_question, proposal.expiry_timestamp),
           category: normalizeCategory(proposal.category) as any,
           expiryTimestamp: expiry,
           embeddingModel: vector?.model ?? null,
-          embeddingVector: vector ? vector.values as any : Prisma.DbNull,
+          embeddingVector: vector ? vector.values : Prisma.DbNull,
           status: 'HELD',
           leaseUntil,
         },
@@ -178,35 +167,20 @@ export async function reserveProposal(input: ReserveInput): Promise<ReserveResul
 }
 
 /** Promote a reservation to COMMITTED and record the created market id. */
-/**
- * Commit a HELD reservation to the market it created. Throws ReservationLostError
- * when the row is no longer HELD (an expired lease is never revived: a
- * near-duplicate may have been reserved meanwhile).
- */
 export async function commitReservation(id: string, marketId: string, tx?: Prisma.TransactionClient): Promise<void> {
   const client = tx ?? prisma;
-  const { count } = await client.marketReservation.updateMany({
-    where: { id, status: 'HELD' },
+  await client.marketReservation.update({
+    where: { id },
     data: { status: 'COMMITTED', marketId },
   });
-  if (count !== 1) {
-    const row = await client.marketReservation.findUnique({ where: { id }, select: { status: true } });
-    throw new ReservationLostError(id, row?.status ?? null);
-  }
 }
 
-/**
- * Release a HELD reservation that did not result in a market (skip, abort,
- * failure). A committed, released or expired row is left unchanged. Returns
- * whether a row was released.
- */
-export async function releaseReservation(id: string, reason: string): Promise<boolean> {
-  const { count } = await prisma.marketReservation.updateMany({
-    where: { id, status: 'HELD' },
+/** Release a reservation that did not result in a market (skip, abort, failure). */
+export async function releaseReservation(id: string, reason: string): Promise<void> {
+  await prisma.marketReservation.update({
+    where: { id },
     data: { status: 'RELEASED' },
-  });
-  if (count === 0) logger.info({ id, reason }, 'releaseReservation: not HELD; left unchanged');
-  return count === 1;
+  }).catch((err) => logger.warn({ err, id, reason }, 'releaseReservation: row not found or already released'));
 }
 
 /** Extend the lease before a long step (chain call, LLM call). */
@@ -218,27 +192,21 @@ export async function extendLease(id: string): Promise<void> {
   });
 }
 
-/**
- * Mark HELD rows whose lease has passed as EXPIRED. Rows are kept for audit;
- * the partial unique index only covers HELD, so they do not block new reservations.
- * Returns the number expired.
- */
-export async function expireReservations(
-  now = new Date(),
-  client: Prisma.TransactionClient | typeof prisma = prisma,
-): Promise<number> {
-  const { count } = await client.marketReservation.updateMany({
+/** Expire HELD rows whose lease has passed. Returns the number deleted. */
+export async function expireReservations(now = new Date()): Promise<number> {
+  const { count } = await prisma.marketReservation.deleteMany({
     where: { status: 'HELD', leaseUntil: { lt: now } },
-    data: { status: 'EXPIRED' },
   });
-  if (count > 0) logger.info({ count }, 'expireReservations: expired reservations');
+  if (count > 0) logger.info({ count }, 'expireReservations: reaped expired reservations');
   return count;
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
 async function expireReservationsTx(tx: Prisma.TransactionClient): Promise<void> {
-  await expireReservations(new Date(), tx);
+  await tx.marketReservation.deleteMany({
+    where: { status: 'HELD', leaseUntil: { lt: new Date() } },
+  });
 }
 
 type CommittedMatch = DedupMatch & { method: 'semantic' | 'lexical' };
@@ -249,7 +217,10 @@ async function checkCommitted(
   vector: ReserveInput['vector'] | undefined,
 ): Promise<CommittedMatch | null> {
 
-  const active = await lexicalCandidates(dedupTokensOf(proposal.market_question), 1);
+  const active = await prisma.market.findMany({
+    where: { status: { in: ['PENDING', 'ACTIVE'] } },
+    select: { id: true, question: true, expiryTimestamp: true },
+  });
 
   for (const m of active) {
     const hit = findLexicalMatch(proposal.market_question, [m.question]);
@@ -264,23 +235,6 @@ async function checkCommitted(
     }
   }
   return null;
-}
-
-export function minSharedTokens(_n: number): number { return 1; }
-
-export async function lexicalCandidates(
-  tokens: string[],
-  minShared: number,
-  client: Prisma.TransactionClient | typeof prisma = prisma,
-  createdAfter?: Date,
-): Promise<Array<{ id: string; question: string; expiryTimestamp: Date }>> {
-  if (!tokens.length) return [];
-  return client.$queryRaw<Array<{ id: string; question: string; expiryTimestamp: Date }>>(Prisma.sql`
-    SELECT id, question, "expiryTimestamp" FROM markets
-    WHERE status IN ('PENDING', 'ACTIVE')
-      AND ("dedupTokens" && ${tokens}::text[] OR "dedupTokens" = '{}')
-      ${createdAfter ? Prisma.sql`AND "createdAt" > ${createdAfter}` : Prisma.empty}
-      AND ("dedupTokens" = '{}' OR cardinality(ARRAY(SELECT unnest("dedupTokens") INTERSECT SELECT unnest(${tokens}::text[]))) >= ${minShared}`);
 }
 
 /** Mirrors normalizeCategory in market.service without a circular import. */

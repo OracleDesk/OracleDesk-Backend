@@ -112,10 +112,16 @@ export class FencedOutError extends Error {
   }
 }
 
-// Test fault injection: runs before the named state's step.
-const sagaFaultHooks = new Map<string, (run: MarketGenerationRun) => Promise<void>>();
+/**
+ * Test fault injection. 'beforeStep' runs before the named state's step;
+ * 'afterEffect' runs after the step returned (its side effects are done) and
+ * before the fenced transition that records them.
+ */
+export type SagaFaultPhase = 'beforeStep' | 'afterEffect';
+type SagaFaultHook = (run: MarketGenerationRun, phase: SagaFaultPhase) => Promise<void>;
+const sagaFaultHooks = new Map<string, SagaFaultHook>();
 
-export function setSagaFaultHook(step: string, fn: ((run: MarketGenerationRun) => Promise<void>) | null): void {
+export function setSagaFaultHook(step: string, fn: SagaFaultHook | null): void {
   if (!fn) sagaFaultHooks.delete(step);
   else sagaFaultHooks.set(step, fn);
 }
@@ -547,8 +553,9 @@ export async function advance(
       const outputs = { ...((run.outputs as RunOutputs) ?? {}) };
       try {
         const hook = sagaFaultHooks.get(state);
-        if (hook) await hook(run);
+        if (hook) await hook(run, 'beforeStep');
         const result = await stepFn({ run, outputs, priority, signal: opts.signal });
+        if (hook) await hook(run, 'afterEffect');
         const merged = jsonSafe({ ...outputs, ...(result.outputs ?? {}) });
         // Never write back a stale in-memory null: leave the column untouched when no step output carries a marketId.
         const marketId = typeof (merged as any).marketId === 'string' ? (merged as any).marketId : (run.marketId ?? undefined);

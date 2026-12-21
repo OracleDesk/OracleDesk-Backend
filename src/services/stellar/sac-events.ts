@@ -27,8 +27,6 @@ export interface SacTransfer {
   toMuxedId: string | null;
   /** Operation index the event came from, when known. */
   opIndex: number | null;
-  /** Position in the complete operation event list. */
-  eventIndex: number;
   /** Asset string topic (`CODE:ISSUER`) when the event carried one. */
   asset: string | null;
 }
@@ -78,7 +76,6 @@ export function decodeSacTransferEvent(event: ExtractedEvent): SacTransfer | nul
       amount: decoded.amount,
       toMuxedId: decoded.toMuxedId,
       opIndex: event.opIndex,
-      eventIndex: event.eventIndex,
       asset,
     };
   } catch {

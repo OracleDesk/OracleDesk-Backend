@@ -14,7 +14,7 @@
  * unknown stays SUBMITTED and blocks new exits for that position until the
  * next call reconciles it against the on-chain balance, so it never sells twice.
  */
-import { Prisma, type PositionExit } from '@prisma/client';
+import type { PositionExit } from '@prisma/client';
 import { nowMs } from '../lib/clock';
 import { config } from '../config';
 import { prisma } from '../lib/prisma';
@@ -25,15 +25,14 @@ import {
   markExecutionReportOutcome,
   recordExecutionQuoteAttempt,
 } from './execution-quality.service';
+import { priceYesBps } from '../generated/fpmm';
 import { writeAgentLog } from '../lib/agent-log';
 import { AppError } from '../middlewares/error.middleware';
 import { CONTRACTS } from '../config/contracts';
-import { CreatedIdUnresolvedError } from './stellar/created-ids';
 import { checkFillDiscrepancies, resolveAgentTradeFill } from './agent-fill.service';
 import {
   bigintToDecimalString,
   decimalToBigint,
-  priceBpsFromRaw,
   toDisplayUsdc,
   usdcFromNumber,
 } from '../lib/amounts';
@@ -42,7 +41,6 @@ import type { Market as OnChainMarket } from '../generated/market-core';
 import {
   Outcomes,
   agentSell,
-  agentSellTraced,
   closeTrade,
   getBreakerConfig,
   getBreakerState,
@@ -56,9 +54,6 @@ import { AgentPausedError } from './agent-controls.service';
 import crypto from 'node:crypto';
 import { ExitTraceDocV1 } from '../schemas/trace';
 import { exitTraceAction } from '../lib/trace-actions';
-import { decisionHashSell } from '../lib/decision-hash';
-import { planTradeBacking } from './trace-policy.service';
-import { publishDecisionTraceInline } from './trace-publish.service';
 
 /** Remaining shares at or below this are dust: the position counts as closed. */
 export const DUST_SHARES = 1_000n;
@@ -248,7 +243,7 @@ async function applyConfirmedExitInTx(
   tx: Prisma.TransactionClient,
   positionId: string,
   exitId: string,
-  p: { sold: bigint; collateralOut: bigint; txHash: string | null; reason: string; note?: string; feeRaw?: bigint | null; reserveYesRaw?: bigint | null; reserveNoRaw?: bigint | null; fillLedger?: number | null; fillMismatch?: unknown },
+  p: { sold: bigint; collateralOut: bigint; txHash: string | null; reason: string; note?: string },
 ): Promise<{ closed: boolean } | null> {
   const [current] = await tx.$queryRaw<
     Array<{
@@ -283,11 +278,6 @@ async function applyConfirmedExitInTx(
       effectivePriceBps,
       txHash: p.txHash,
       error: p.note ?? null,
-      feeRaw: p.feeRaw == null ? undefined : bigintToDecimalString(p.feeRaw),
-      reserveYesRaw: p.reserveYesRaw == null ? undefined : bigintToDecimalString(p.reserveYesRaw),
-      reserveNoRaw: p.reserveNoRaw == null ? undefined : bigintToDecimalString(p.reserveNoRaw),
-      fillLedger: p.fillLedger ?? undefined,
-      fillMismatch: p.fillMismatch as any,
     },
   });
   if (won.count === 0) return null;
@@ -572,8 +562,8 @@ async function planBreakerSafeExit(
     const sale = calcSell(rSold, rOther, plan.collateralOut, feeBps);
     const postYesBps = Number(
       outcome === 'YES'
-        ? priceYesBps(sale.newReserveSold, sale.newReserveOther)
-        : priceYesBps(sale.newReserveOther, sale.newReserveSold),
+        ? priceYesBps(sale.newRSold, sale.newROther)
+        : priceYesBps(sale.newROther, sale.newRSold),
     );
     const impactBps = Math.abs(postYesBps - preYesBps);
     const bandBps = breakerSt ? Math.abs(postYesBps - Number(breakerSt.ref_price_bps)) : 0;
@@ -717,36 +707,16 @@ export async function exitPosition(
     });
 
     try {
-      const backing = await planTradeBacking('TRADER').catch(() => 'untraced' as const);
-      let result: Awaited<ReturnType<typeof agentSell>>;
-      if (backing === 'traced' && mode === 'live') {
-        const traceId = crypto.randomUUID();
-        const deadline = BigInt(Math.floor(Date.now() / 1000) + config.TRADE_DECISION_TTL_SECONDS);
-        const limitPriceBps = Math.max(1, Math.min(10_000, priceBpsFromRaw(plan.collateralOut, plan.maxSharesIn) ?? 1));
-        const decisionHash = decisionHashSell({ marketId: onChainMarketId, outcome, collateral: plan.collateralOut, bound: plan.maxSharesIn, limitPriceBps, deadline });
-        const probability = (position.markPriceBps ?? 5_000) / 10_000;
-        await prisma.reasoningTrace.create({ data: {
-          id: traceId, marketId: position.marketId, agentType: 'TRADER', decisionType: 'EXIT',
-          sourcesUsed: [{ source: 'position_exit', weight: 1, signal: opts.reason }],
-          probabilityEstimate: probability, marketProbability: probability, edge: 0,
-          confidenceInterval: { lower: probability, upper: probability }, previewSources: [{ source: 'position_exit', signal: opts.reason }],
-        } });
-        await prisma.positionExit.update({ where: { id: row.id }, data: { traceId } });
-        const confirmedTraceId = await publishDecisionTraceInline({
-          traceId,
-          payload: { schemaVersion: 2, kind: 'oracledesk.trace.exit-decision', traceId, agentType: 'TRADER',
-            market: { backendId: position.marketId, onChainId: onChainMarketId.toString() }, reason: opts.reason },
-          action: exitTraceAction(outcome), marketId: onChainMarketId, decisionHash,
-          frozen: { collateralIn: plan.collateralOut, minSharesOut: plan.maxSharesIn, limitPriceBps, deadline },
-        });
-        if (confirmedTraceId === null) throw new ExitError('TRACE_NOT_CONFIRMED', 'Exit decision trace was not confirmed');
-        result = await agentSellTraced({ market_id: onChainMarketId, outcome: outcomeValue(outcome), collateral_out: plan.collateralOut,
-          max_shares_in: plan.maxSharesIn, limit_price_bps: limitPriceBps, deadline, trace_id: confirmedTraceId }, undefined,
-        { kind: 'trade.sell', refId: row.id });
-      } else {
-        result = await agentSell({ market_id: onChainMarketId, outcome: outcomeValue(outcome), collateral_out: plan.collateralOut,
-          max_shares_in: plan.maxSharesIn }, undefined, { kind: 'trade.sell', refId: row.id });
-      }
+      const result = await agentSell(
+        {
+          market_id: onChainMarketId,
+          outcome: outcomeValue(outcome),
+          collateral_out: plan.collateralOut,
+          max_shares_in: plan.maxSharesIn,
+        },
+        undefined,
+        { kind: 'trade.sell', refId: row.id },
+      );
       if (result.txHash) {
         await markExecutionReportOutcome({
           positionExitId: row.id,
@@ -755,8 +725,6 @@ export async function exitPosition(
         });
       }
       const sold = BigInt(result.value);
-      const finalSold = sold;
-      const finalCollateralOut = plan.collateralOut;
 
       if (result.mode === 'dry-run') {
         await prisma.positionExit.update({
@@ -877,30 +845,18 @@ export async function handleTradeSellOutcome(
     select: { id: true, marketId: true },
   });
   if (!pos) return;
-  const hashes = [outcome.txHash, row.landedHash, row.hash].filter((hash): hash is string => Boolean(hash));
-  const events = await ctx.tx.chainEvent.findMany({
-    where: { contractName: 'marketCore', eventName: 'Trade', txHash: { in: hashes } },
-    select: { params: true, ledger: true },
-  });
-  const position = await ctx.tx.position.findUnique({ where: { id: exit.positionId }, select: { market: { select: { onChainMarketId: true } } } });
-  const event = events.find((item: any) => {
-    const data = item.params as Record<string, any>;
-    return data.is_buy === false && (position?.market?.onChainMarketId == null || BigInt(data.market_id) === position.market.onChainMarketId);
-  });
-  if (!event) throw new CreatedIdUnresolvedError('trade.sell', { outboxId: row.id, txHashes: hashes });
-  const fill = event.params as Record<string, any>;
-  const sold = BigInt(fill.shares);
-  const collateralOut = BigInt(fill.collateral);
+  const sold = BigInt(String(outcome.value ?? '0'));
+  const collateralOut = decimalToBigint(exit.collateralOutRaw ?? '0');
   const applied = await applyConfirmedExitInTx(ctx.tx, pos.id, exitId, {
     sold,
     collateralOut,
     txHash: outcome.txHash ?? null,
     reason: exit.reason,
-    feeRaw: fill.fee == null ? null : BigInt(fill.fee),
-    reserveYesRaw: fill.reserve_yes == null ? null : BigInt(fill.reserve_yes),
-    reserveNoRaw: fill.reserve_no == null ? null : BigInt(fill.reserve_no),
-    fillLedger: event.ledger ?? outcome.ledger ?? null,
-    fillMismatch: outcome.value == null || BigInt(String(outcome.value)) === sold ? null : { returnValue: String(outcome.value), eventShares: sold.toString() },
+    feeRaw: eventFill?.fee ?? null,
+    reserveYesRaw: eventFill?.reserveYes ?? null,
+    reserveNoRaw: eventFill?.reserveNo ?? null,
+    fillLedger: eventFill?.ledger ?? outcome.ledger ?? null,
+    fillMismatch,
   });
   if (applied) {
     ctx.afterCommit(() =>
@@ -917,7 +873,7 @@ export async function handleTradeSellOutcome(
           collateralOutRaw: collateralOut.toString(),
           txHash: outcome.txHash ?? null,
         },
-    }).then(() => undefined).catch(() => undefined),
+      }).catch(() => undefined),
     );
   }
 }

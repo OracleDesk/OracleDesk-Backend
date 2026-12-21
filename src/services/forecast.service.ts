@@ -29,7 +29,6 @@ import { now as clockNow } from '../lib/clock';
 import { callLLMStructured } from '../lib/llm';
 import { LlmBudgetExceeded } from '../lib/llm-budget';
 import { currentContext } from '../lib/context';
-import { writeAgentLog } from '../lib/agent-log';
 import { defineStructured } from '../lib/llm-schema';
 import { forecastV1, getPrompt, type ForecastVars, type PromptDef } from '../lib/prompts';
 import { canonicalJson, sha256Hex, verifyTraceHash } from '../utils/hash.util';
@@ -281,7 +280,7 @@ export function buildForecastPrompt(
   input: ForecastInput,
   promptDef: PromptDef<ForecastVars> = forecastV1,
   fixedNonce?: string,
-): { system: string; user: string; citations: Record<string, string | undefined>; sent: CitationSource[]; quarantinedIds: string[] } {
+): { system: string; user: string; citations: Record<string, string | undefined> } {
   const sanitized = input.signals.map((s, i) => ({
     ...sanitizeSignal({
       source: s.source,
@@ -308,14 +307,6 @@ export function buildForecastPrompt(
     questionDocBlock: doc ? `QUESTION DOCUMENT (pinned, hash-verified):\n${doc}` : 'QUESTION DOCUMENT: none available.',
     signalsBlock: clean.length > 0 ? renderUntrustedBlock(clean, 'untrusted_signals', fixedNonce) : '(no relevant signals)',
   });
-  const sent: CitationSource[] = clean.map((s) => ({
-    promptId: s.id,
-    signalId: citations[s.id] ?? null,
-    source: s.source,
-    title: s.title,
-    url: s.url ?? null,
-  }));
-  const quarantinedIds = quarantined.map((s) => s.id);
   return { system, user, citations, sent, quarantinedIds };
 }
 
@@ -362,13 +353,9 @@ export function llmForecaster(
   return {
     name: 'llm',
     async forecast(input) {
-      const { system, user, citations, sent, quarantinedIds } = buildForecastPrompt(input, promptDef);
-      const signalHashes = input.signals.map((signal) => sha256Hex(canonicalJson(signal)));
-      const allProvenance: LlmProvenance[] = [];
-      const accepted: Array<{ value: LlmForecastOutput; model: string; provenance: LlmProvenance; rejectedAdjustments: RejectedAdjustment[]; citedSignalIds: string[] }> = [];
+      const { system, user, citations } = buildForecastPrompt(input, promptDef);
       const outputs: Array<{ value: LlmForecastOutput; model: string; provenance: LlmProvenance }> = [];
       for (let i = 0; i < samples; i++) {
-        if (input.signal?.aborted) return null;
         if (!session.takeLlmCall()) {
           logger.info({ marketId: input.marketId, llmCalls: session.llmCalls }, 'Forecast LLM call cap reached for this cycle');
           break;
@@ -381,7 +368,6 @@ export function llmForecaster(
               ? { purpose: 'admin_forecast', priority: 'admin' }
               : { purpose: 'trader_forecast', priority: 'cron' },
             task: 'forecasting',
-            signal: input.signal,
             prompt: { id: promptDef.id, version: promptDef.version, hash: promptDef.contentHash },
           });
 
@@ -666,7 +652,7 @@ export async function forecastMarket(
   market: ForecastMarket,
   agg: AggregatedSignals,
   session: ForecastSession,
-  deps: { forecasters?: Forecaster[]; cache?: ForecastCache; fetchDoc?: DocFetcher; now?: Date; recalibration?: (category: string) => Promise<RecalibrationMap>; priceReader?: ReflectorReader; signal?: AbortSignal } = {},
+  deps: { forecasters?: Forecaster[]; cache?: ForecastCache; fetchDoc?: DocFetcher; now?: Date; recalibration?: (category: string) => Promise<RecalibrationMap>; priceReader?: ReflectorReader } = {},
 ): Promise<MarketForecast | null> {
   const c = deps.cache ?? cache;
   const relevant = relevantSignals(market, agg);
@@ -687,7 +673,6 @@ export async function forecastMarket(
   const now = deps.now ?? clockNow();
   const questionDoc = await loadQuestionDoc(market, deps.fetchDoc);
   const input = buildForecastInput(market, relevant, questionDoc, now);
-  input.signal = deps.signal;
   // Price-spec markets settle from the feed, so the price model is required and
   // the LLM is optional and down-weighted; the base-rate table has no class for them (#458).
   const priced = input.priceSpec !== undefined;
@@ -699,7 +684,6 @@ export async function forecastMarket(
     logger.warn({ forecaster: f.name, marketId: market.id, err: (err as Error)?.message }, 'Forecaster failed');
     return null;
   })));
-  if (deps.signal?.aborted) return null;
   let members = results.filter((m): m is ModelForecast => m !== null);
   if (priced) {
     if (!members.some((m) => m.model === PRICE_MODEL_NAME)) {

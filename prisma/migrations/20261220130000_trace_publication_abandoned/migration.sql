@@ -1,1 +1,0 @@
-ALTER TYPE "TracePublicationStatus" ADD VALUE IF NOT EXISTS 'ABANDONED';

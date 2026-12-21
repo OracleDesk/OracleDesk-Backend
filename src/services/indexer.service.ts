@@ -206,7 +206,7 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
         }
       }
     } else if (event.contractName === 'resolver') {
-      if (['ResolutionProposed', 'ResolutionFinalized', 'PriceResolution', 'PriceResolutionV2', 'PriceResolutionScaled', 'PriceResolutionSource'].includes(event.eventName)) {
+      if (['ResolutionProposed', 'ResolutionFinalized', 'PriceResolution'].includes(event.eventName)) {
         if (marketIdStr) {
           await cache.invalidateTag(`resolver:${marketIdStr}`, event.ledger);
           await cache.invalidateTag(`market:${marketIdStr}`, event.ledger);
@@ -221,16 +221,6 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
         }
       }
     } else if (event.contractName === 'treasury') {
-      if (['TracePolicyChanged', 'TracePolicySet'].includes(event.eventName)) {
-        await cache.invalidateTag('treasury:trace-policy', event.ledger);
-      }
-      if (['ModeChanged', 'DrawdownPause', 'EmergencyMode', 'AgentsHalted', 'AgentsUnhalted'].includes(event.eventName)) {
-        await cache.invalidateTag('treasury:mode', event.ledger);
-      }
-      if (['AgentHalted', 'AgentPolicySet', 'AgentRemoved'].includes(event.eventName)) {
-        const address = String((event.params as Record<string, unknown> | null)?.agent ?? '');
-        if (address) await cache.invalidateTag(`treasury:agent:${address}`, event.ledger);
-      }
       if (
         [
           'TradeAuthorized',
@@ -333,48 +323,9 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
   }
 
   // #309: verify price-mode resolutions independently after the poll tick.
-  if (event.contractName === 'resolver' && ['PriceResolution', 'PriceResolutionV2'].includes(event.eventName)) {
-    if (event.eventName === 'PriceResolution') {
-      const v2 = await prisma.chainEvent.findFirst({
-        where: { txHash: event.txHash, contractName: 'resolver', eventName: 'PriceResolutionV2' },
-        select: { id: true },
-      });
-      if (v2) return;
-    }
+  if (event.contractName === 'resolver' && event.eventName === 'PriceResolution') {
     const verifier = await import('./price-resolution-verifier.service');
     verifier.schedulePriceVerification(event.id);
-    return;
-  }
-
-  if (event.contractName === 'reasoningRegistry' && event.eventName === 'TraceCommitted') {
-    const commitId = BigInt(String(p.commit_id));
-    const commitment = typeof p.commitment === 'string' ? p.commitment : Buffer.from(p.commitment as Uint8Array).toString('hex');
-    const local = await prisma.traceCommit.findFirst({ where: { commitment }, select: { id: true } });
-    if (local) await prisma.traceCommit.update({ where: { id: local.id }, data: { commitId, revealDeadline: BigInt(String(p.reveal_deadline)), status: 'COMMITTED' } });
-    else await prisma.traceCommit.create({ data: { commitId, commitment, traceHash: null, salt: null, revealDeadline: BigInt(String(p.reveal_deadline)), status: 'COMMITTED' } });
-    return;
-  }
-  if (event.contractName === 'reasoningRegistry' && event.eventName === 'TraceRevealed') {
-    const commitId = BigInt(String(p.commit_id));
-    const traceId = BigInt(String(p.trace_id));
-    await prisma.traceCommit.updateMany({
-      where: { commitId },
-      data: { status: 'REVEALED', revealTraceId: traceId },
-    });
-    const traceCommit = await prisma.traceCommit.findFirst({ where: { commitId }, select: { traceId: true } });
-    if (traceCommit?.traceId) {
-      const trace = await prisma.reasoningTrace.findUnique({ where: { id: traceCommit.traceId }, select: { onChainTraceId: true } });
-      if (trace && trace.onChainTraceId === null) {
-        await prisma.reasoningTrace.update({ where: { id: traceCommit.traceId }, data: { onChainTraceId: traceId, verified: true } });
-      }
-    }
-    return;
-  }
-  if (event.contractName === 'reasoningRegistry' && event.eventName === 'RevealDeadlineMissed') {
-    await prisma.traceCommit.updateMany({
-      where: { commitId: BigInt(String(p.commit_id)), status: { not: 'REVEALED' } },
-      data: { status: 'MISSED', missedAt: event.ledgerClosedAt },
-    });
     return;
   }
 
@@ -916,7 +867,7 @@ export async function backfillEvents(
           // #35: an indexed event proves its transaction landed. A matching
           // non-terminal outbox row resolves now instead of on the next poll.
           await import('./stellar/outbox')
-            .then((m) => m.recoverByTxHash(decoded.txHash, { ledger: decoded.ledger }))
+            .then((m) => m.recoverByTxHash(decoded.txHash))
             .catch((err) =>
               logger.warn({ err: err instanceof Error ? err.message : err, txHash: decoded.txHash }, 'Indexer: outbox recovery by txHash failed'),
             );

@@ -2,7 +2,6 @@ import type { Request, Response } from 'express';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { config } from '../config';
-import { getRedis } from '../lib/redis';
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { sendSuccess, sendError, parsePagination, buildPaginationMeta } from '../utils/response.util';
@@ -28,9 +27,8 @@ import {
   getPaymentIntent,
   submitPaymentIntent,
 } from '../services/payment-intent.service';
-import { issueEntitlementToken } from '../services/entitlement/token.service';
+import { getEntitlementJwks, verifyEntitlementToken, issueEntitlementToken } from '../services/entitlement/token.service';
 import { ENTITLEMENT_HEADER } from '../services/entitlement/token.service';
-import { recordIssuedEntitlement, verifyTraceEntitlement } from '../services/entitlement/access.service';
 
 const preauthorizeSchema = z.object({
   type: z.enum(['PER_TRACE', 'DAILY_PASS']).default('DAILY_PASS'),
@@ -125,31 +123,17 @@ export async function getTrace(req: Request, res: Response): Promise<void> {
   const id = String(req.params.id);
   const userId = req.user?.userId;
   const entitlement = req.get(ENTITLEMENT_HEADER);
-  let entitlementAccessType: 'DAILY_PASS' | 'PER_TRACE' | null = null;
-  let bearerOnlyEntitlement = false;
+  let entitlementAccess = false;
   if (entitlement) {
-    // #437: entitlement access now goes only through verifyTraceEntitlement,
-    // which enforces revocation (isRevoked) and subject binding — a
-    // presented but invalid/foreign-subject/revoked token never upgrades
-    // access. The failure reason is surfaced on a response header so
-    // clients can drop dead tokens, never in the body.
-    const result = await verifyTraceEntitlement(entitlement, id, userId ? { userId } : undefined);
-    if (result.ok) {
-      entitlementAccessType = result.accessType;
-      bearerOnlyEntitlement = !userId;
-    } else {
-      res.setHeader('X-OracleDesk-Entitlement-Status', result.reason);
-      logger.info({ traceId: id, reason: result.reason }, 'Entitlement token rejected');
-    }
+    const verified = await verifyEntitlementToken({
+      token: entitlement,
+      jwks: getEntitlementJwks(),
+      audience: config.X402_ENTITLEMENT_AUDIENCE,
+      traceId: id,
+    });
+    entitlementAccess = verified.valid;
   }
-  const trace = await getTracWithAccessControl(id, userId, entitlementAccessType);
-  // A CDN must never cache a bearer-only entitled read as shared content
-  // (#437): the cachePolicy below only looks at the Authorization header,
-  // so force personalised caching here when access came from the
-  // entitlement header without a logged-in user.
-  if (bearerOnlyEntitlement) res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
-  // #438: surface the verdict behind withdrawn/sale decisions on every read.
-  if (trace?.verdict?.kind) res.setHeader('X-OracleDesk-Trace-Verdict', trace.verdict.kind);
+  const trace = await getTracWithAccessControl(id, userId, entitlementAccess);
   sendSuccess(res, trace);
 }
 
@@ -204,32 +188,15 @@ export async function unlockTrace(req: Request, res: Response): Promise<void> {
   });
 
   const trace = await getTracWithAccessControl(traceId, req.user.userId).catch(() => null);
-  // #438: the pass has already been recorded above and must never be
-  // refused after that point — a 4xx here would invite a retry the claim
-  // lock turns into a replay. A refused trace simply gets no entitlement.
-  const traceSale = trace ? { status: trace.withdrawn ? 'BLOCKED' : 'OK', reason: trace.verdict?.kind ?? null } : null;
-  let entitlement = null;
-  if (trace && !trace.withdrawn) {
-    const issued = issueEntitlementToken({
-      subject: req.user.userId,
-      traceId,
-      onChainTraceId: trace.onChainTraceId ?? null,
-      expiresAt: subscription.endsAt ?? subscription.expiresAt,
-    });
-    // #437: persist the token against its subscription before returning it.
-    // The money has already moved (recordPayment above), so a persistence
-    // failure must not undo the purchase — it only withholds this token;
-    // the pass itself still grants access through checkAccess().
-    await recordIssuedEntitlement({
-      jti: issued.jti,
-      userId: req.user.userId,
-      subscriptionId: subscription.id,
-      traceId,
-      expiresAt: issued.expiresAt,
-    });
-    entitlement = issued;
-  }
-  sendSuccess(res, { subscription: toSubscriptionDto(subscription), trace, entitlement, traceSale }, 201);
+  const entitlement = trace
+    ? issueEntitlementToken({
+        subject: req.user.userId,
+        traceId,
+        onChainTraceId: trace.onChainTraceId ?? null,
+        expiresAt: subscription.endsAt ?? subscription.expiresAt,
+      })
+    : null;
+  sendSuccess(res, { subscription: toSubscriptionDto(subscription), trace, entitlement }, 201);
 }
 
 type AllowanceAmount = { ok: true; value: bigint; deprecated: boolean } | { ok: false; message: string };
@@ -397,6 +364,8 @@ export async function submitIntent(req: Request, res: Response): Promise<void> {
 
 // Restored from #154 (0fbe386); dropped by the 3756171 merge.
 
+const usedNonces = new Set<string>();
+
 /**
  * GET /traces/:id/key
  * Returns decryption key for entitled users (daily pass / subscription).
@@ -412,30 +381,6 @@ export async function getTraceKey(req: Request, res: Response): Promise<void> {
   if (!access.hasAccess) {
     sendError(res, 403, 'FORBIDDEN', 'Active pass or subscription required to access trace key');
     return;
-  }
-
-  // #438: a trace whose on-chain verdict is flagged/revoked/hash-mismatched
-  // never releases its data key, even to an existing pass holder — the
-  // sealed content is the premium product; only plaintext metadata (served
-  // by getTrace, marked withdrawn) stays readable for audit.
-  const traceForSale = await prisma.reasoningTrace.findUnique({
-    where: { id: traceId },
-    select: {
-      id: true, onChainTraceId: true, traceHash: true, agentWallet: true,
-      verdict: true, verdictReason: true, verdictEffectiveFrom: true, verdictCheckedAt: true, verdictVersion: true,
-    },
-  });
-  if (traceForSale) {
-    const { resolveTraceSale } = await import('../services/trace-sale-policy');
-    const { verdict, action } = await resolveTraceSale(traceForSale as any);
-    if (action.kind === 'refuse') {
-      logger.warn({ traceId, userId: req.user.userId, verdict: verdict.kind }, 'Trace key release refused by sale policy');
-      const code = verdict.kind === 'HASH_MISMATCH' ? 'TRACE_HASH_MISMATCH'
-        : action.status === 503 ? 'TRACE_VERDICT_UNAVAILABLE'
-        : 'TRACE_WITHDRAWN';
-      sendError(res, action.status, code, 'This trace is no longer available for release');
-      return;
-    }
   }
 
   const traceKey = await prisma.traceKey.findUnique({
@@ -485,6 +430,15 @@ export async function releaseTraceKeyInternal(req: Request, res: Response): Prom
     return;
   }
 
+  if (usedNonces.has(nonce)) {
+    sendError(res, 401, 'REPLAYED_NONCE', 'Nonce has already been used');
+    return;
+  }
+  usedNonces.add(nonce);
+  if (usedNonces.size > 10000) {
+    usedNonces.clear();
+  }
+
   const onChainTraceId = String(req.params.onChainTraceId);
   const expectedSig = crypto
     .createHmac('sha256', secret)
@@ -493,19 +447,6 @@ export async function releaseTraceKeyInternal(req: Request, res: Response): Prom
 
   if (signature.toLowerCase() !== expectedSig.toLowerCase()) {
     sendError(res, 401, 'INVALID_SIGNATURE', 'HMAC signature verification failed');
-    return;
-  }
-
-  // Shared, expiring replay protection across backend instances. Fail closed
-  // if Redis cannot establish the nonce claim.
-  try {
-    const claimed = await getRedis().set(`x402:key-release:nonce:${nonce}`, '1', 'EX', 300, 'NX');
-    if (claimed !== 'OK') {
-      sendError(res, 401, 'REPLAYED_NONCE', 'Nonce has already been used');
-      return;
-    }
-  } catch {
-    sendError(res, 503, 'AUTH_UNAVAILABLE', 'Key release replay protection is unavailable');
     return;
   }
 

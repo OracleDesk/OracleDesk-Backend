@@ -15,9 +15,8 @@ import { prisma } from '../../lib/prisma';
 import { socketStreamClusterStats } from '../../lib/socket-stream';
 import type { AlertLevel } from '../alerts.service';
 import { controlsOverview, type PauseSource } from '../agent-controls.service';
-import { failureClass } from '../trace-publication-dlq.service';
 
-export type SubjectType = 'agent_pause' | 'trace_backing_mismatch' | 'outbox_stuck' | 'outbox_unhandled' | 'outbox_landed_unconfirmed' | 'cron_failing' | 'reconcile_drift' | 'socket_stream' | 'trace_publication_failed';
+export type SubjectType = 'agent_pause' | 'outbox_stuck' | 'outbox_unhandled' | 'cron_failing' | 'reconcile_drift' | 'socket_stream';
 
 export interface Observation {
   subjectKey: string;
@@ -34,13 +33,8 @@ export interface Evaluator {
 
 const PAUSE_SEVERITY: Record<PauseSource, AlertLevel> = {
   failure_breaker: 'CRITICAL',
-  resolution_auto: 'WARN',
   drawdown: 'CRITICAL',
   chain_paused: 'WARN',
-  chain_mode: 'CRITICAL',
-  trace_policy: 'WARN',
-  spec_drift: 'CRITICAL',
-  chain_admin: 'WARN',
   operator: 'INFO',
 };
 
@@ -64,17 +58,6 @@ export const agentPauses: Evaluator = {
       });
     }
     return out;
-  },
-};
-
-export const traceBackingMismatch: Evaluator = {
-  subjectType: 'trace_backing_mismatch',
-  async evaluate() {
-    const { scopes } = await controlsOverview();
-    return scopes.flatMap((scope) => scope.holds
-      .filter((hold) => hold.source === 'trace_policy' && /mismatch/i.test(hold.reason))
-      .map((hold) => ({ subjectKey: `${scope.scope}:${hold.createdAt.toISOString()}`, bad: true, severity: 'CRITICAL' as const,
-        summary: 'A trace-backed trade failed its on-chain decision or signer integrity check', detail: { scope: scope.scope, reason: hold.reason } })));
   },
 };
 
@@ -137,21 +120,6 @@ export const outboxUnhandled: Evaluator = {
       summary: `${list.length} terminal ${kind} chain write(s) with no completion handler run`,
       detail: { kind, count: list.length, sampleIds: list.slice(0, 5).map((r) => r.id) },
     }));
-  },
-};
-
-export const outboxLandedUnconfirmed: Evaluator = {
-  subjectType: 'outbox_landed_unconfirmed',
-  async evaluate(now) {
-    const before = new Date(now.getTime() - config.OUTBOX_EVIDENCE_ALERT_MS);
-    const rows: Array<{ id: string; kind: string; landedEvidenceLedger: number | null }> = await prisma.chainTransaction.findMany({
-      where: { landedEvidenceLedger: { not: null }, status: { in: ['BUILT', 'SIGNED', 'SUBMITTED', 'PENDING'] }, updatedAt: { lt: before } },
-      select: { id: true, kind: true, landedEvidenceLedger: true }, orderBy: { updatedAt: 'asc' },
-    });
-    if (rows.length === 0) return [];
-    return [{ subjectKey: 'outbox:landed-unconfirmed', bad: true, severity: 'CRITICAL',
-      summary: `${rows.length} transaction(s) have indexed landing evidence but RPC has not confirmed them`,
-      detail: { count: rows.length, sample: rows.slice(0, 10) } }];
   },
 };
 
@@ -230,31 +198,11 @@ export const socketStreamLag: Evaluator = {
   },
 };
 
-export const tracePublicationFailed: Evaluator = {
-  subjectType: 'trace_publication_failed',
-  async evaluate(now) {
-    const rows = await prisma.tracePublication.findMany({ where: { status: 'FAILED' }, select: { id: true, lastError: true, failedAt: true } });
-    const groups = new Map<string, typeof rows>();
-    for (const row of rows) {
-      const key = failureClass(row.lastError);
-      groups.set(key, [...(groups.get(key) ?? []), row]);
-    }
-    return (['agent', 'payload', 'market', 'unconfirmed', 'exhausted'] as const).map((key) => {
-      const group = groups.get(key) ?? [];
-      return { subjectKey: key, bad: group.length > 0, severity: key === 'agent' ? 'CRITICAL' as const : 'WARN' as const,
-        summary: `${group.length} failed trace publication(s): ${key}`, detail: { count: group.length, evaluatedAt: now.toISOString() } };
-    });
-  },
-};
-
 export const DEFAULT_EVALUATORS: readonly Evaluator[] = [
   agentPauses,
-  traceBackingMismatch,
   outboxStuck,
   outboxUnhandled,
-  outboxLandedUnconfirmed,
   cronFailing,
   reconcileDrift,
   socketStreamLag,
-  tracePublicationFailed,
 ];

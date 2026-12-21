@@ -1,13 +1,6 @@
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { withAdvisoryLock } from '../lib/advisory-lock';
-import cron, { type ScheduledTask } from 'node-cron';
-import { config } from '../config';
-import { newId, runWithContext } from '../lib/context';
-import { AppError } from '../lib/app-error';
-import type { JobName } from './jobs';
-import { CRON_JOBS_BY_NAME, resolveJobEnabled, resolveJobExpression } from './jobs';
-import { deadline, TimeoutError } from '../lib/resilience';
 
 export type CronOutcome = 'success' | 'failure';
 
@@ -96,7 +89,6 @@ const registeredJobs = new Map<JobName, { expression: string; timezone: string; 
 const pendingBuffer: CronRunRecord[] = [];
 let droppedCount = 0;
 let heartbeatTimer: NodeJS.Timeout | null = null;
-const shutdownController = new AbortController();
 let storeOverride: CronPersistenceStore | null = null;
 
 // ─── Prisma Store Adapter ───────────────────────────────────────────────────
@@ -187,37 +179,6 @@ const defaultStore: CronPersistenceStore = {
 
 function activeStore(): CronPersistenceStore {
   return storeOverride ?? defaultStore;
-}
-
-async function persistFinish(row: CronRunRecord, inserted: boolean): Promise<void> {
-  try {
-    await withWriteTimeout(() => activeStore().finishRun(row, inserted));
-  } catch (err) {
-    logger.warn({ job: row.job, err: scrubCronErrorMessage(err) }, 'cron run persistence failed');
-    enqueueBuffered(row);
-  }
-}
-
-async function persistRegistration(name: JobName, expression: string, timezone: string, enabled: boolean): Promise<void> {
-  try {
-    await withWriteTimeout(() => activeStore().upsertRegistration({
-      instanceId: config.INSTANCE_ID, job: name, expression, timezone, enabled, heartbeatAt: new Date(),
-    }));
-  } catch (err) {
-    logger.warn({ job: name, err: scrubCronErrorMessage(err) }, 'cron registration persistence failed');
-  }
-}
-
-function ensureHeartbeatLoop(): void {
-  if (heartbeatTimer) return;
-  heartbeatTimer = setInterval(() => {
-    const now = new Date();
-    for (const [job, registration] of registeredJobs) {
-      void activeStore().upsertRegistration({ instanceId: config.INSTANCE_ID, job, ...registration, heartbeatAt: now })
-        .catch((err) => logger.warn({ job, err: scrubCronErrorMessage(err) }, 'cron heartbeat persistence failed'));
-    }
-  }, HEARTBEAT_INTERVAL_MS);
-  heartbeatTimer.unref();
 }
 
 /** Test seam: replace persistence store and reset buffer state. */
@@ -325,11 +286,19 @@ const MAX_ERROR_CHARS = 500;
 /** Upsert into cron_runs; the streak increments atomically across instances. */
 export async function persistCronRun(job: string, outcome: CronOutcome, at: Date, error?: string): Promise<void> {
   if (outcome === 'success') {
-    await prisma.$executeRaw`INSERT INTO cron_run_status (job, "lastSuccessAt", "failureStreak", "updatedAt") VALUES (${job}, ${at}, 0, now()) ON CONFLICT (job) DO UPDATE SET "lastSuccessAt" = EXCLUDED."lastSuccessAt", "failureStreak" = 0, "updatedAt" = now()`;
+    await prisma.cronRunStatus.upsert({
+      where: { job },
+      create: { job, lastSuccessAt: at, failureStreak: 0 },
+      update: { lastSuccessAt: at, failureStreak: 0 },
+    });
     return;
   }
   const lastError = (error ?? 'error').slice(0, MAX_ERROR_CHARS);
-  await prisma.$executeRaw`INSERT INTO cron_run_status (job, "lastFailureAt", "failureStreak", "lastError", "updatedAt") VALUES (${job}, ${at}, 1, ${lastError}, now()) ON CONFLICT (job) DO UPDATE SET "lastFailureAt" = EXCLUDED."lastFailureAt", "failureStreak" = cron_run_status."failureStreak" + 1, "lastError" = EXCLUDED."lastError", "updatedAt" = now()`;
+  await prisma.cronRunStatus.upsert({
+    where: { job },
+    create: { job, lastFailureAt: at, failureStreak: 1, lastError },
+    update: { lastFailureAt: at, failureStreak: { increment: 1 }, lastError },
+  });
 }
 
 export function getCronStatus(): Record<string, { lastSuccess?: LegacyCronRun; lastFailure?: LegacyCronRun }> {

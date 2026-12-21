@@ -99,14 +99,6 @@ export interface Usage {
   model: string;
 }
 
-/** Provider error with usage metadata captured before response parsing failed. */
-export class LlmUsageError extends Error {
-  constructor(readonly original: unknown, readonly usage: Usage) {
-    super(original instanceof Error ? original.message : String(original));
-    this.name = 'LlmUsageError';
-  }
-}
-
 export interface Lease {
   id: string;
   provider: Provider;
@@ -213,7 +205,6 @@ function defaultSettings(): GuardSettings {
     tokenBudget: config.LLM_DAILY_TOKEN_BUDGET,
     costBudgetMicros: config.LLM_DAILY_COST_BUDGET_MICROS,
     reservePct: config.LLM_ADMIN_RESERVE_PCT,
-    classPolicy: resolveClassPolicyFromConfig(),
     rpm: { anthropic: config.LLM_ANTHROPIC_RPM, gemini: config.LLM_GEMINI_RPM, openai: config.LLM_OPENAI_RPM },
     failureThreshold: config.LLM_BREAKER_FAILURE_THRESHOLD,
     openMs: config.LLM_BREAKER_OPEN_MS,
@@ -225,15 +216,13 @@ function defaultSettings(): GuardSettings {
   };
 }
 
+/** `rpm` may name only some providers; the rest keep their configured rate. */
+export type GuardSettingsOverride = Partial<Omit<GuardSettings, 'rpm'>> & { rpm?: Partial<Record<Provider, number>> };
+
 let overrides: GuardSettingsOverride = {};
 export function settings(): GuardSettings {
   const base = defaultSettings();
-  return {
-    ...base,
-    ...overrides,
-    rpm: { ...base.rpm, ...overrides.rpm },
-    classPolicy: { ...base.classPolicy, ...overrides.classPolicy },
-  };
+  return { ...base, ...overrides, rpm: { ...base.rpm, ...overrides.rpm } };
 }
 
 /** Test seam. Pass `{}` to restore config-derived settings. */
@@ -489,7 +478,7 @@ export async function record(
 }
 
 export interface Classified {
-  outcome: 'error' | 'quota' | 'aborted';
+  outcome: 'error' | 'quota';
   options?: RecordOptions;
 }
 
@@ -509,9 +498,7 @@ export async function withLease<T>(
   try {
     result = await fn(lease);
   } catch (err) {
-    const c: Classified = opts.signal?.aborted
-      ? { outcome: 'aborted' as const }
-      : opts.classify?.(err) ?? { outcome: 'error' as const };
+    const c = opts.classify?.(err) ?? { outcome: 'error' as const };
     await record(lease, null, c.outcome, c.options);
     throw err;
   }

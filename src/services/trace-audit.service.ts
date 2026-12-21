@@ -23,7 +23,6 @@ import {
   getOnChainTraceOrNull,
   ArchivedEntryError,
 } from './chain.service';
-import { classifyTraceDoc } from '../schemas/trace-classify';
 
 export { TraceAuditStatus };
 
@@ -279,8 +278,6 @@ export interface ClassifyResult {
   detail?: Record<string, unknown>;
   computedHash?: string;
   onChainHash?: string;
-  schemaFamily?: string;
-  schemaVersion?: number;
 }
 
 /**
@@ -360,14 +357,6 @@ export function classify(input: ClassifyInput): ClassifyResult {
   const isKnownAgent = Array.from(knownAgents).some((k) => k.toUpperCase() === agentUpper);
 
   if (!db) {
-    if (fetched && !('error' in fetched)) {
-      const computedHash = sha256Hex(fetched.bytes).toLowerCase();
-      if (computedHash === onChainHash) {
-        const schema = classifyTraceDoc(fetched.bytes);
-        if (!schema.valid) return { status: TraceAuditStatus.SCHEMA_INVALID, onChainHash, computedHash, schemaFamily: schema.family, schemaVersion: schema.version, detail: { issues: schema.issues } };
-        if (schema.family === 'agentd') return { status: TraceAuditStatus.FOREIGN_RUNTIME, onChainHash, computedHash, schemaFamily: schema.family, schemaVersion: schema.version };
-      }
-    }
     if (!isKnownAgent) {
       return {
         status: TraceAuditStatus.FOREIGN_AGENT,
@@ -414,11 +403,6 @@ export function classify(input: ClassifyInput): ClassifyResult {
         detail: { onChainHash, computedHash, ipfsCid: onChain.ipfs_cid },
       };
     }
-    const schema = classifyTraceDoc(fetched.bytes);
-    if (!schema.valid) return { status: TraceAuditStatus.SCHEMA_INVALID, onChainHash, computedHash, schemaFamily: schema.family, schemaVersion: schema.version, detail: { issues: schema.issues } };
-    if (schema.family !== 'backend') return { status: TraceAuditStatus.SCHEMA_INVALID, onChainHash, computedHash, schemaFamily: schema.family, schemaVersion: schema.version, detail: { reason: 'Backend row contains non-backend document' } };
-    var schemaFamily: string | undefined = schema.family;
-    var schemaVersion: number | undefined = schema.version;
   }
 
   // Unlinked in DB: matched by hash or market, but onChainTraceId is null
@@ -444,8 +428,6 @@ export function classify(input: ClassifyInput): ClassifyResult {
     status: TraceAuditStatus.VERIFIED,
     onChainHash,
     computedHash,
-    schemaFamily,
-    schemaVersion,
     detail: Object.keys(detail).length > 0 ? detail : undefined,
   };
 }
@@ -908,8 +890,6 @@ export async function runTraceAudit(opts: TraceAuditOptions = {}): Promise<Trace
           ...(publishTxHash ? { publishTxHash } : {}),
           lastAuditStatus: classified.status,
           lastAuditedAt: new Date(),
-          schemaFamily: classified.schemaFamily ?? null,
-          schemaVersion: classified.schemaVersion ?? null,
         },
       });
       relinked++;
@@ -919,8 +899,6 @@ export async function runTraceAudit(opts: TraceAuditOptions = {}): Promise<Trace
         data: {
           lastAuditStatus: classified.status,
           lastAuditedAt: new Date(),
-          schemaFamily: classified.schemaFamily ?? null,
-          schemaVersion: classified.schemaVersion ?? null,
           // When verdict reader is absent (legacy mock), fall back to hash verification;
           // when present, verified is controlled strictly by trace_verdict === VALID (#306).
           verified: classified.status === TraceAuditStatus.FOREIGN_COPY ? false : hasVerdictReader
@@ -980,8 +958,6 @@ export async function runTraceAudit(opts: TraceAuditOptions = {}): Promise<Trace
         onChainHash: classified.onChainHash ?? null,
         computedHash: classified.computedHash ?? null,
         status: classified.status,
-        schemaFamily: classified.schemaFamily ?? null,
-        schemaVersion: classified.schemaVersion ?? null,
         detail: classified.detail ? (classified.detail as any) : undefined,
       },
       update: {

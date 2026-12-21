@@ -20,7 +20,7 @@ import { config } from '../config';
 import { CONTRACTS } from '../config/contracts';
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
-import { marketCommitmentHash, validateResolutionSpec, type ResolutionSpecJson } from '../lib/resolution-spec';
+import { resolutionHash, validateResolutionSpec, type ResolutionSpecJson } from '../lib/resolution-spec';
 import { canonicalBytes, sha256Hex } from '../utils/hash.util';
 import { AppError } from '../middlewares/error.middleware';
 import { baseOptions, ResolverClient, rpcServer } from './stellar/clients';
@@ -123,7 +123,7 @@ export async function committedSignerSpec(marketId: string): Promise<SignerConte
   let rehashed: string;
   try {
     validateResolutionSpec(stored);
-    rehashed = marketCommitmentHash(market).toString('hex');
+    rehashed = resolutionHash(stored).toString('hex');
   } catch {
     throw new AppError(409, 'SPEC_MISMATCH', 'The stored resolution spec cannot be verified');
   }

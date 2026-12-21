@@ -24,24 +24,19 @@ import { config } from '../config';
 import { AppError } from '../middlewares/error.middleware';
 import { pinJson } from '../services/ipfs.service';
 import { anchorRefs } from '../services/pin-ledger.service';
-import { publishTrace, publishDecisionTrace, revealTrace, ExpiredError, ChainPendingError } from '../services/chain.service';
+import { publishTrace, ExpiredError, ChainPendingError } from '../services/chain.service';
 import { ChainError } from '../services/stellar/errors';
 import { AgentPausedError } from '../services/agent-controls.service';
 import { agentSigner } from '../services/stellar/clients';
-import { classifyTraceDoc } from '../schemas/trace-classify';
-import { canonicalBytes } from '../utils/hash.util';
 import { defaultRegistryReader, type RegistryReader } from '../services/trace-audit.service';
 import { config as appConfig } from '../config';
 import { loadKeks, sealTrace, type TracePublicPart } from '../services/trace-crypto.service';
 import { canonicalBytesStrict } from '../utils/hash.util';
-import { classifyMarketLanding } from '../services/market-landing.service';
-import { findExistingPublication, type ExistenceInput, type ExistenceResult } from '../services/trace-existence.service';
-import { revealableSalt } from '../lib/trace-commitment';
 
 const S = TracePublicationStatus;
 
 /** Contract errors that retrying can't fix. */
-const PERMANENT_CONTRACT_ERRORS = new Set(['AgentNotRegistered', 'ChainedAgentMustChain', 'EmptyAction', 'EmptyCid']);
+const PERMANENT_CONTRACT_ERRORS = new Set(['AgentNotRegistered', 'EmptyAction', 'EmptyCid']);
 const BASE_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 60 * 60_000;
 const MARKET_WAIT_MS = 5 * 60_000;
@@ -49,6 +44,8 @@ const MARKET_WAIT_MS = 5 * 60_000;
 const PAUSED_RECHECK_MS = 5 * 60_000;
 const DRY_RUN_RECHECK_MS = 6 * 60 * 60_000;
 const CLAIM_LEASE_MS = 2 * 60_000;
+/** How many of a market's newest registry traces the duplicate check reads. */
+const DUPLICATE_SCAN_LIMIT = 10;
 /** Max state transitions handled for one row in one pass. */
 const MAX_STEPS = 6;
 
@@ -60,7 +57,6 @@ export interface TracePublisher {
       action: string;
       trace_hash: Buffer;
       ipfs_cid: string;
-      decision_hash?: Buffer;
     },
     ref?: { kind: string; refId: string },
   ): Promise<{ mode: 'dry-run' | 'live'; value: bigint; txHash: string | null }>;
@@ -68,26 +64,17 @@ export interface TracePublisher {
 
 export const defaultPublisher: TracePublisher = {
   agent: () => agentSigner().publicKey as string,
-  publish: (args, ref) => args.decision_hash
-    ? publishDecisionTrace({ agent: agentSigner().publicKey as string, market_id: args.market_id,
-      action: { tag: args.action.startsWith('sell') ? 'Sell' : 'Buy', values: undefined },
-      trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, decision_hash: args.decision_hash }, undefined, ref)
-    : publishTrace({ agent: agentSigner().publicKey as string, ...args,
-      action: { tag: args.action.startsWith('sell') ? 'Sell' : 'Buy', values: undefined } as any }, undefined, undefined, ref),
+  publish: (args, ref) => publishTrace({ agent: agentSigner().publicKey as string, ...args }, undefined, undefined, ref),
 };
 
 export interface PublicationRow {
   id: string;
   traceId: string;
   action: string;
-  mode: string;
-  decisionAbandoned: boolean;
-  createdAt: Date;
   payload: unknown;
   status: TracePublicationStatus;
   attempts: number;
   submittedTraceId: bigint | null;
-  marketWaitSince?: Date | null;
 }
 
 export interface WorkerDeps {
@@ -98,7 +85,6 @@ export interface WorkerDeps {
   dryRun?: boolean;
   maxAttempts?: number;
   confirmTimeoutMs?: number;
-  existence?: (input: ExistenceInput) => Promise<ExistenceResult>;
   claim?: (batch: number, now: Date) => Promise<PublicationRow[]>;
 }
 
@@ -110,7 +96,6 @@ interface Ctx {
   dryRun: boolean;
   maxAttempts: number;
   confirmTimeoutMs: number;
-  existence: NonNullable<WorkerDeps['existence']>;
   now: Date;
 }
 
@@ -124,7 +109,6 @@ function ctxFrom(deps: WorkerDeps, now: Date): Ctx {
     dryRun: deps.dryRun ?? config.CHAIN_EXECUTION_MODE === 'dry-run',
     maxAttempts: deps.maxAttempts ?? config.TRACE_PUBLISH_MAX_ATTEMPTS,
     confirmTimeoutMs: deps.confirmTimeoutMs ?? config.TRACE_CONFIRM_TIMEOUT_MS,
-    existence: deps.existence ?? ((input) => findExistingPublication(input, { prisma: deps.prisma, reader: deps.reader })),
     now,
   };
 }
@@ -145,7 +129,7 @@ const hexOf = (h: Buffer | Uint8Array | string) =>
 export async function claimDuePublications(batch: number, now: Date, prisma: any = defaultPrisma): Promise<PublicationRow[]> {
   return prisma.$transaction(async (tx: any) => {
     const rows: PublicationRow[] = await tx.$queryRaw`
-      SELECT "id", "traceId", "action", "payload", "status", "attempts", "submittedTraceId", "mode", "createdAt", "decisionAbandoned"
+      SELECT "id", "traceId", "action", "payload", "status", "attempts", "submittedTraceId"
       FROM "trace_publications"
       WHERE "status" IN ('AWAITING_PIN', 'AWAITING_MARKET', 'READY', 'SUBMITTED')
         AND "nextAttemptAt" <= ${now}
@@ -200,12 +184,7 @@ export async function processPublication(row: PublicationRow, ctxOrDeps: Ctx | W
 type Advance = { row: Partial<PublicationRow>; park: boolean } | null;
 
 async function update(ctx: Ctx, id: string, data: Record<string, unknown>) {
-  if (data.status && data.status !== S.AWAITING_MARKET) data.marketWaitSince = null;
   await ctx.prisma.tracePublication.update({ where: { id }, data });
-}
-
-async function markFailed(ctx: Ctx, id: string, lastError: string, extra: Record<string, unknown> = {}) {
-  await update(ctx, id, { status: S.FAILED, lastError, failedAt: ctx.now, ...extra });
 }
 
 async function loadTrace(ctx: Ctx, traceId: string) {
@@ -236,28 +215,31 @@ async function confirm(ctx: Ctx, row: PublicationRow, onChainTraceId: bigint | n
   return { row: { status: S.CONFIRMED }, park: true };
 }
 
+/** Newest-first scan of the market's registry index for this agent + hash. */
+async function findOnChainDuplicate(ctx: Ctx, marketId: bigint, traceHash: string): Promise<bigint | null> {
+  const agent = ctx.publisher.agent().toUpperCase();
+  const count = await ctx.reader.marketTraceCount(marketId);
+  for (let i = count - 1n, seen = 0; i >= 0n && seen < DUPLICATE_SCAN_LIMIT; i--, seen++) {
+    const id = await ctx.reader.marketTraceAt(marketId, i);
+    const onChain = await ctx.reader.getOnChainTraceOrNull(id);
+    if (!onChain) continue;
+    if (String(onChain.agent).toUpperCase() === agent && hexOf(onChain.trace_hash) === traceHash.toLowerCase()) {
+      return id;
+    }
+  }
+  return null;
+}
+
 async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
   switch (row.status) {
     case S.AWAITING_PIN: {
-      if (row.mode === 'reveal') {
-        const trade = await ctx.prisma.trade.findFirst({ where: { traceId: row.traceId }, select: { status: true } });
-        if (trade?.status === 'PENDING') {
-          const age = row.createdAt ? ctx.now.getTime() - row.createdAt.getTime() : 0;
-          if (age < config.TRACE_COMMIT_ORPHAN_MS) {
-            await update(ctx, row.id, { lastError: 'AWAITING_TRADE_RESULT', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
-            return { row: {}, park: true };
-          }
-          await update(ctx, row.id, { decisionAbandoned: true });
-          row.decisionAbandoned = true;
-        }
-      }
       if (row.payload == null) {
         const trace = await loadTrace(ctx, row.traceId);
         if (trace?.traceHash && trace.ipfsCid) {
           await update(ctx, row.id, { status: S.AWAITING_MARKET });
           return { row: { status: S.AWAITING_MARKET }, park: false };
         }
-        await markFailed(ctx, row.id, 'NO_PAYLOAD');
+        await update(ctx, row.id, { status: S.FAILED, lastError: 'NO_PAYLOAD' });
         return { row: { status: S.FAILED }, park: true };
       }
       const alreadyPinned = await ctx.prisma.reasoningTrace.findUnique({
@@ -271,11 +253,7 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
         const payload = row.payload as { entry?: { traceId?: string | null; onChainTraceId?: string | null } };
         const entryTraceId = payload.entry?.traceId;
         if (entryTraceId && !payload.entry?.onChainTraceId) {
-          const entry = await ctx.prisma.reasoningTrace.findUnique({ where: { id: entryTraceId }, select: { onChainTraceId: true, publication: { select: { status: true, lastError: true } } } });
-          if (entry?.publication?.status === S.FAILED && entry.publication.lastError === 'MARKET_NEVER_LANDED') {
-            await markFailed(ctx, row.id, 'ENTRY_TRACE_UNPUBLISHABLE');
-            return { row: { status: S.FAILED }, park: true };
-          }
+          const entry = await ctx.prisma.reasoningTrace.findUnique({ where: { id: entryTraceId }, select: { onChainTraceId: true } });
           if (entry?.onChainTraceId == null) {
             await update(ctx, row.id, { lastError: 'AWAITING_ENTRY_TRACE', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
             return { row: {}, park: true };
@@ -292,10 +270,6 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
         });
         let pinPayload = payload;
         let sealed: ReturnType<typeof sealTrace> | null = null;
-        const classification = classifyTraceDoc(canonicalBytes(payload));
-        if (classification.family !== 'backend' || !classification.valid) {
-          throw new AppError(422, 'TRACE_SCHEMA_INVALID', 'Only valid backend trace documents can be pinned', { issues: classification.issues, family: classification.family, version: classification.version });
-        }
         // Private traces are premium. Public traces remain plaintext by design.
         if (appConfig.TRACE_CONFIDENTIAL && trace && !trace.isPublic && trace.contentMode !== 'SEALED_V1') {
           const keks = loadKeks(appConfig);
@@ -342,23 +316,16 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
     case S.AWAITING_MARKET: {
       const trace = await loadTrace(ctx, row.traceId);
       if (!trace) {
-        await markFailed(ctx, row.id, 'TRACE_NOT_FOUND');
+        await update(ctx, row.id, { status: S.FAILED, lastError: 'TRACE_NOT_FOUND' });
         return { row: { status: S.FAILED }, park: true };
       }
       if (trace.market?.status === 'CANCELLED') {
-        await markFailed(ctx, row.id, 'MARKET_CANCELLED');
+        await update(ctx, row.id, { status: S.FAILED, lastError: 'MARKET_CANCELLED' });
         return { row: { status: S.FAILED }, park: true };
       }
       if (trace.market?.onChainMarketId == null) {
-        const landing = await classifyMarketLanding(trace.marketId, ctx.now, ctx.prisma);
-        const since = row.marketWaitSince ?? landing.since;
-        const waited = ctx.now.getTime() - since.getTime();
-        if (!ctx.dryRun && landing.state === 'NEVER_SUBMITTED' && waited >= config.TRACE_MARKET_WAIT_MAX_MS) {
-          await markFailed(ctx, row.id, 'MARKET_NEVER_LANDED', { marketWaitSince: since });
-          return { row: { status: S.FAILED }, park: true };
-        }
-        const interval = ctx.dryRun ? DRY_RUN_RECHECK_MS : Math.min(config.TRACE_MARKET_WAIT_MAX_INTERVAL_MS, MARKET_WAIT_MS * (2 ** Math.min(8, Math.floor(waited / MARKET_WAIT_MS))));
-        await update(ctx, row.id, { marketWaitSince: since, lastError: `AWAITING_MARKET:${landing.state}`, nextAttemptAt: after(ctx.now, interval) });
+        // Waiting isn't a failed attempt.
+        await update(ctx, row.id, { nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
         return { row: {}, park: true };
       }
       await update(ctx, row.id, { status: S.READY });
@@ -371,74 +338,11 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
         await update(ctx, row.id, { status: S.AWAITING_MARKET });
         return { row: { status: S.AWAITING_MARKET }, park: false };
       }
-      if (!ctx.dryRun && row.mode !== 'reveal') {
+      if (!ctx.dryRun) {
         // Never publish a hash twice: trust the indexer link first, then chain state.
         if (trace.onChainTraceId != null) return confirm(ctx, row, trace.onChainTraceId, true);
-        const exists = await ctx.existence({ traceId: row.traceId, marketId: trace.market.onChainMarketId,
-          traceHash: trace.traceHash, agent: ctx.publisher.agent() });
-        if (exists.kind === 'FOUND' && row.mode !== 'decision') return confirm(ctx, row, exists.onChainTraceId, false);
-        if (exists.kind === 'IN_FLIGHT' || exists.kind === 'UNKNOWN') {
-          await update(ctx, row.id, {
-            lastError: exists.kind === 'IN_FLIGHT' ? 'DUPLICATE_CHECK_IN_FLIGHT' : `DUPLICATE_CHECK_INCOMPLETE:${exists.reason}`,
-            nextAttemptAt: after(ctx.now, MARKET_WAIT_MS),
-          });
-          return { row: {}, park: true };
-        }
-      }
-      if (row.mode === 'reveal') {
-        const commit = await ctx.prisma.traceCommit.findUnique({ where: { traceId: row.traceId } });
-        if (trace.onChainTraceId !== null) return confirm(ctx, row, trace.onChainTraceId, true);
-        if (commit?.status === 'REVEALED') {
-          if (commit.revealTraceId !== null) return confirm(ctx, row, commit.revealTraceId, false);
-          await update(ctx, row.id, { lastError: 'REVEAL_CONFIRMED_WITHOUT_TRACE_ID', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
-          return { row: {}, park: true };
-        }
-        const revealAttempts = await ctx.prisma.chainTransaction.findMany({
-          where: { kind: 'trace.reveal', refId: row.traceId },
-          select: { id: true, status: true, returnValue: true },
-          orderBy: { createdAt: 'desc' },
-        });
-        const pendingReveal = revealAttempts.find((attempt: any) =>
-          ['BUILT', 'SIGNED', 'SUBMITTED', 'PENDING'].includes(attempt.status),
-        );
-        if (pendingReveal) {
-          await update(ctx, row.id, {
-            lastError: `REVEAL_IN_FLIGHT:${pendingReveal.id}`,
-            nextAttemptAt: after(ctx.now, MARKET_WAIT_MS),
-          });
-          return { row: {}, park: true };
-        }
-        const confirmedReveal = revealAttempts.find((attempt: any) =>
-          attempt.status === 'SUCCESS' && attempt.returnValue != null,
-        );
-        if (confirmedReveal) return confirm(ctx, row, BigInt(String(confirmedReveal.returnValue)), false);
-        const linkedTrade = await ctx.prisma.trade.findFirst({ where: { traceId: row.traceId }, select: { status: true } });
-        if (linkedTrade?.status === 'PENDING') {
-          await update(ctx, row.id, { lastError: 'AWAITING_TRADE_RESULT', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
-          return { row: {}, park: true };
-        }
-        if (commit?.status === 'FAILED') {
-          await update(ctx, row.id, { mode: 'publish', lastError: null });
-          return { row: { mode: 'publish' }, park: false };
-        }
-        if (!commit?.commitId || !commit.salt || !commit.traceHash) {
-          await update(ctx, row.id, { lastError: 'TRACE_COMMIT_NOT_READY', nextAttemptAt: after(ctx.now, MARKET_WAIT_MS) });
-          return { row: {}, park: true };
-        }
-        if (trace.traceHash.toLowerCase() !== commit.traceHash.toLowerCase()) {
-          await update(ctx, row.id, { status: S.FAILED, lastError: 'REVEAL_HASH_MISMATCH' });
-          return { row: { status: S.FAILED }, park: true };
-        }
-        const revealed = await revealTrace({ agent: ctx.publisher.agent(), commit_id: commit.commitId,
-          trace_hash: Buffer.from(commit.traceHash, 'hex'), salt: revealableSalt(Buffer.from(commit.salt), commit.saltKid), ipfs_cid: trace.ipfsCid },
-          undefined, { kind: 'trace.reveal', refId: row.traceId });
-        if (revealed.mode === 'dry-run') {
-          await update(ctx, row.id, { nextAttemptAt: after(ctx.now, DRY_RUN_RECHECK_MS) });
-          return { row: {}, park: true };
-        }
-        await update(ctx, row.id, { status: S.SUBMITTED, submittedTxHash: revealed.txHash, submittedTraceId: revealed.value,
-          nextAttemptAt: after(ctx.now, ctx.confirmTimeoutMs), lastError: null });
-        return { row: { status: S.SUBMITTED, submittedTraceId: revealed.value }, park: true };
+        const dup = await findOnChainDuplicate(ctx, trace.market.onChainMarketId, trace.traceHash);
+        if (dup !== null) return confirm(ctx, row, dup, false);
       }
       const result = await ctx.publisher.publish(
         {
@@ -446,8 +350,6 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
           action: row.action,
           trace_hash: Buffer.from(trace.traceHash, 'hex'),
           ipfs_cid: trace.ipfsCid,
-          ...(row.mode === 'decision' && typeof (row.payload as any)?.decisionHash === 'string'
-            ? { decision_hash: Buffer.from((row.payload as any).decisionHash, 'hex') } : {}),
         },
         // #35: the trace.publish completion handler links onChainTraceId even
         // when this worker dies before its own confirm step runs.
@@ -481,7 +383,7 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
       }
       const attempts = row.attempts + 1;
       if (attempts >= ctx.maxAttempts) {
-        await markFailed(ctx, row.id, 'NOT_CONFIRMED', { attempts });
+        await update(ctx, row.id, { status: S.FAILED, attempts, lastError: 'NOT_CONFIRMED' });
         return { row: { status: S.FAILED, attempts }, park: true };
       }
       await update(ctx, row.id, { status: S.READY, attempts, nextAttemptAt: after(ctx.now, backoffMs(attempts)) });
@@ -528,13 +430,13 @@ async function handleError(row: PublicationRow, err: unknown, ctx: Ctx): Promise
   const contractError = err instanceof ChainError ? err.contractError : null;
   const message = contractError ?? (err instanceof Error ? err.message : String(err));
   if (contractError && PERMANENT_CONTRACT_ERRORS.has(contractError)) {
-    await markFailed(ctx, row.id, contractError);
+    await update(ctx, row.id, { status: S.FAILED, lastError: contractError });
     logger.error({ traceId: row.traceId, contractError }, 'Trace publication failed permanently');
     return S.FAILED;
   }
   const attempts = row.attempts + 1;
   if (attempts >= ctx.maxAttempts) {
-    await markFailed(ctx, row.id, message, { attempts });
+    await update(ctx, row.id, { status: S.FAILED, attempts, lastError: message });
     logger.error({ traceId: row.traceId, attempts, err }, 'Trace publication gave up after max attempts');
     return S.FAILED;
   }

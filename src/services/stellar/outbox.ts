@@ -37,8 +37,6 @@ import type { Prisma } from '@prisma/client';
 import { config } from '../../config';
 import { getChainCache } from '../../lib/chain-cache';
 import { logger } from '../../lib/logger';
-import { withCallerClass } from '../../lib/context';
-import { withTimeout } from '../../lib/resilience';
 import {
   acquireLease,
   assertLeaseHeld,
@@ -65,25 +63,11 @@ import type { OperationClass } from './fees';
 import { decideExpiry, type ExpiryDecision } from './timebounds';
 import { classifyFailure } from './failures';
 import { readRpcSequence, withSourceAccount } from './sequence';
-import { tagsForWrite } from './write-tags';
 
 export type OutboxStatus = 'BUILT' | 'SIGNED' | 'SUBMITTED' | 'PENDING' | 'SUCCESS' | 'FAILED' | 'EXPIRED';
 
 export const TERMINAL_STATUSES: readonly OutboxStatus[] = ['SUCCESS', 'FAILED', 'EXPIRED'];
 const IN_FLIGHT: readonly OutboxStatus[] = ['BUILT', 'SIGNED', 'SUBMITTED', 'PENDING'];
-const rowWriteIntents = new Map<string, string>();
-
-function rowArgsObject(args: unknown): Record<string, unknown> {
-  return args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
-}
-
-async function refreshWriteIntentForRow(row: ChainTransactionRow): Promise<void> {
-  if (!row.method) return;
-  const old = rowWriteIntents.get(row.id);
-  if (old) await getChainCache().endWrite(old).catch(() => undefined);
-  const tags = tagsForWrite(row.method, rowArgsObject(row.args));
-  if (tags.length) rowWriteIntents.set(row.id, await getChainCache().beginWrite(tags, config.OUTBOX_INLINE_WAIT_MS + 30_000));
-}
 
 /** How long a BUILT/SIGNED row may sit before recovery treats it as crashed. */
 export const SIGNED_GRACE_MS = 30_000;
@@ -113,7 +97,6 @@ export interface ChainTransactionRow {
   feeBumpHashes: string[];
   feeBumpEnvelopes: unknown;
   landedHash: string | null;
-  landedEvidenceLedger?: number | null;
   bumpAttempts: number;
   attempts: number;
   error: string | null;
@@ -150,7 +133,6 @@ export interface OutboxStore {
   /** Fee-bump bookkeeping (#38): CAS on bumpAttempts. */
   recordBump(row: ChainTransactionRow, outerHash: string, envelope: unknown): Promise<boolean>;
   recordError(id: string, error: string): Promise<void>;
-  recordLandedEvidence?(id: string, ledger: number): Promise<void>;
 }
 
 // Prisma's client is generated from the schema; the cast keeps this module
@@ -233,9 +215,6 @@ export function prismaOutboxStore(client: typeof prisma | Prisma.TransactionClie
     async recordError(id, error) {
       await db.updateMany({ where: { id }, data: { error } });
     },
-    async recordLandedEvidence(id, ledger) {
-      await db.updateMany({ where: { id, landedEvidenceLedger: null }, data: { landedEvidenceLedger: ledger } });
-    },
   };
   PRISMA_STORES.add(store);
   return store;
@@ -277,7 +256,6 @@ export function fencedOutboxStore(
     recordBump: (row, outerHash, envelope) =>
       runWrite((s) => s.recordBump(row, outerHash, envelope), () => base.recordBump(row, outerHash, envelope)),
     recordError: (id, error) => runWrite((s) => s.recordError(id, error), () => base.recordError(id, error)),
-    recordLandedEvidence: (id, ledger) => runWrite((s) => s.recordLandedEvidence?.(id, ledger) ?? Promise.resolve(), () => base.recordLandedEvidence?.(id, ledger) ?? Promise.resolve()),
   };
   if (isPrisma) PRISMA_STORES.add(fenced);
   FENCED_STORES.add(fenced);
@@ -295,6 +273,7 @@ export interface CompletionOutcome {
   error?: string | null;
   /** Full GetTransactionResponse when available, so handlers can read events without re-fetching. */
   confirmedTx?: unknown;
+  ledger?: number | null;
 }
 
 export interface CompletionContext {
@@ -318,8 +297,6 @@ export const DOMAIN_KINDS: ReadonlySet<string> = new Set([
   'trade.buy',
   'trade.sell',
   'trace.publish',
-  'trace.commit',
-  'trace.reveal',
   'resolver.price_spec',
   'resolver.resolve_price',
   'resolver.signer_spec',
@@ -533,10 +510,9 @@ function errorClass(err: unknown): string {
  * Wraps every runCompletionHandler call site at once, so recovery, bump and
  * inline paths all feed the same streak. Per instance, not cluster-wide.
  */
-async function trackHandlerRun<T>(kind: string, fn: () => Promise<T>): Promise<T> {
-  let value: T;
+async function trackHandlerRun(kind: string, fn: () => Promise<void>): Promise<void> {
   try {
-    value = await fn();
+    await fn();
   } catch (err) {
     const prev = handlerStreaks.get(kind);
     handlerStreaks.set(kind, {
@@ -547,7 +523,6 @@ async function trackHandlerRun<T>(kind: string, fn: () => Promise<T>): Promise<T
     throw err;
   }
   if (handlerStreaks.get(kind)?.count) handlerStreaks.set(kind, { count: 0, lastErrorClass: null, since: null });
-  return value;
 }
 
 /** Per-kind completion-handler failure streaks on this instance (#220). */
@@ -686,10 +661,7 @@ export interface RecoverDeps {
   leaseDb?: LeaseDb;
   /** Override recovery lease TTL (ms) for tests. */
   leaseTtlMs?: number;
-  mode?: RecoverMode;
 }
-
-export type RecoverMode = 'full' | 'landed-only';
 
 export interface RecoveryStats {
   resolved: number;
@@ -804,7 +776,7 @@ function num(value: unknown): number | null {
  * be proven expired. Shared by the recovery worker and the admin abandon.
  */
 export function ledgerExpiry(
-  row: Pick<ChainTransactionRow, 'maxTime' | 'submitLedger'> & { landedEvidenceLedger?: number | null },
+  row: Pick<ChainTransactionRow, 'maxTime' | 'submitLedger'>,
   resp: RetentionFields,
   skewSeconds = OUTBOX_EXPIRY_SKEW_SECONDS,
 ): LedgerExpiry {
@@ -816,9 +788,6 @@ export function ledgerExpiry(
     maxTime: row.maxTime != null ? row.maxTime.toString() : null,
     submitLedger: row.submitLedger,
   };
-  if (row.landedEvidenceLedger != null) {
-    return { ...base, decision: 'PENDING', reason: `landed per indexer at ledger ${row.landedEvidenceLedger}; awaiting RPC getTransaction` };
-  }
   if (row.maxTime == null) {
     return { ...base, decision: 'UNKNOWN', reason: 'expiry unprovable: row has no maxTime (written before timebounds, #42)' };
   }
@@ -920,7 +889,7 @@ export async function recoverRow(
   const nowSecs = deps.now ? deps.now() : Math.floor(Date.now() / 1000);
 
   // Crash between create and sign: nothing was signed, nothing can land.
-  if (row.status === 'BUILT' && deps.mode !== 'landed-only') {
+  if (row.status === 'BUILT') {
     const moved = await completeOutboxRow(
       row,
       { status: 'FAILED', error: 'abandoned before signing' },
@@ -954,7 +923,7 @@ export async function recoverRow(
       const value = parseReturnValue(row, anyResp.returnValue);
       const moved = await completeOutboxRow(
         row,
-        { status: 'SUCCESS', value, txHash: landed.hash, confirmedTx: landed.resp },
+        { status: 'SUCCESS', value, txHash: landed.hash },
         {
           transition: {
             from: [...IN_FLIGHT],
@@ -1005,17 +974,6 @@ export async function recoverRow(
     return stats;
   }
 
-  if (row.landedEvidenceLedger != null) {
-    const reason = `landed per indexer at ledger ${row.landedEvidenceLedger}; awaiting RPC getTransaction`;
-    if (row.error !== reason) await store.recordError(row.id, reason);
-    return stats;
-  }
-
-  // An indexed event is proof of landing even when a lagging RPC node has
-  // not exposed the transaction yet. Never make a terminal or submission
-  // decision from this one bounded indexer lookup.
-  if (deps.mode === 'landed-only') return stats;
-
   // NOT_FOUND everywhere. Past the timebounds nothing can land any more,
   // judged by ledger close time and RPC retention, never the host clock (#221).
   const expiry = ledgerExpiry(row, lastResp);
@@ -1039,6 +997,11 @@ export async function recoverRow(
       stats.handled++;
     }
     return stats;
+  }
+
+  // Row is still in-flight: extend its write intent while pending (#330).
+  if (row.status === 'PENDING' || row.status === 'SUBMITTED') {
+    await refreshWriteIntentForRow(row);
   }
 
   // Crash between sign and send: the stored envelope resubmits byte-for-byte,
@@ -1182,22 +1145,12 @@ export async function recoverInFlight(deps: RecoverDeps = {}): Promise<RecoveryS
  * Indexer hook (#35): an indexed event's txHash proves the transaction landed,
  * so a matching non-terminal row resolves without waiting for the poll.
  */
-export async function recoverByTxHash(txHash: string, evidence?: { ledger: number } | RecoverDeps, deps: RecoverDeps = {}): Promise<'resolved' | 'busy' | 'skipped' | 'evidence-recorded'> {
-  const actualDeps = evidence && 'ledger' in evidence ? deps : (evidence as RecoverDeps | undefined) ?? deps;
+export async function recoverByTxHash(txHash: string, deps: RecoverDeps = {}): Promise<void> {
   return withCallerClass('agent', async () => {
-    const store = actualDeps.store ?? prismaOutboxStore();
+    const store = deps.store ?? prismaOutboxStore();
     const row = await store.findByAnyHash([txHash]);
-    if (!row || TERMINAL_STATUSES.includes(row.status as OutboxStatus)) return 'skipped';
-    let resolved = false;
-    const indexedEvidence = evidence && 'ledger' in evidence ? evidence : null;
-    const leased = await withRowLease(row.id, async () => {
-      const fresh = await freshRow(store, row, (current) => !TERMINAL_STATUSES.includes(current.status as OutboxStatus));
-      if (!fresh) return;
-      const stats = await recoverRow(fresh, { ...actualDeps, store, mode: 'landed-only' });
-      resolved = stats.resolved > 0;
-      if (indexedEvidence && !resolved) await store.recordLandedEvidence?.(fresh.id, indexedEvidence.ledger);
-    }, { store: actualDeps.store, ttlMs: actualDeps.leaseTtlMs });
-    return leased === 'BUSY' ? 'busy' : resolved ? 'resolved' : indexedEvidence ? 'evidence-recorded' : 'skipped';
+    if (!row || TERMINAL_STATUSES.includes(row.status as OutboxStatus)) return;
+    await recoverRow(row, { ...deps, store });
   });
 }
 

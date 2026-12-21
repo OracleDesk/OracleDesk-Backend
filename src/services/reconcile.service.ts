@@ -8,7 +8,7 @@ import type { PrismaClient } from '@prisma/client';
 import { Contract, scValToNative, xdr } from '@stellar/stellar-sdk';
 import { CONTRACTS, PAYMENTS_RECIPIENT } from '../config/contracts';
 import { config } from '../config';
-import { marketCommitmentHash, type ResolutionSpecJson } from '../lib/resolution-spec';
+import { resolutionHash, type ResolutionSpecJson } from '../lib/resolution-spec';
 import {
   CURSOR_ID,
   backfillEvents,
@@ -210,7 +210,7 @@ export async function reconcile(
       specs.missing.push(market.id);
       continue;
     }
-    const computed = marketCommitmentHash(market).toString('hex');
+    const computed = resolutionHash(market.resolutionSpec as unknown as ResolutionSpecJson).toString('hex');
     if (computed !== market.resolutionHash) specs.hashMismatch.push(market.id);
   }
 

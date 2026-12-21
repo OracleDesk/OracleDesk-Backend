@@ -21,7 +21,7 @@ import { config } from '../config';
 import { CONTRACTS } from '../config/contracts';
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
-import { marketCommitmentHash, validateResolutionSpec, type ResolutionSpecJson } from '../lib/resolution-spec';
+import { resolutionHash, validateResolutionSpec, type ResolutionSpecJson } from '../lib/resolution-spec';
 import { canonicalJson, sha256Hex } from '../utils/hash.util';
 import { AppError } from '../middlewares/error.middleware';
 import { AlertService, type DisputeAlert, type AlertLevel } from './alerts.service';
@@ -30,7 +30,6 @@ import { fetchIpfsBytes } from './ipfs.service';
 import { agentSigner, baseOptions, readClients, ResolverClient, rpcServer } from './stellar/clients';
 import { contractErrorName } from './stellar/errors';
 import { resolverState } from './chain.service';
-import { assessResolverIndependence, controlledKeys } from './resolver-policy.service';
 
 export type Verdict = 'PENDING' | 'AGREE' | 'DISAGREE' | 'INSUFFICIENT' | 'ERROR';
 
@@ -97,7 +96,7 @@ export async function ledgerTime(): Promise<LedgerTime> {
 // ─── Recording proposals (called by the indexer) ─────────────────────────
 
 /** The market's signer spec, only if it re-hashes to the hash committed in Market.resolutionHash. */
-export function verifiedSignerSpec(market: Pick<Market, 'resolutionSpec' | 'resolutionHash' | 'resolutionScheme'> | null):
+export function verifiedSignerSpec(market: Pick<Market, 'resolutionSpec' | 'resolutionHash'> | null):
   | { spec: Extract<ResolutionSpecJson, { kind: 'signers' }> }
   | { error: string } {
   if (!market) return { error: 'UNKNOWN_MARKET' };
@@ -105,7 +104,7 @@ export function verifiedSignerSpec(market: Pick<Market, 'resolutionSpec' | 'reso
   const spec = market.resolutionSpec as unknown as ResolutionSpecJson;
   try {
     validateResolutionSpec(spec);
-    if (marketCommitmentHash(market).toString('hex') !== market.resolutionHash.toLowerCase()) return { error: 'SPEC_HASH_MISMATCH' };
+    if (resolutionHash(spec).toString('hex') !== market.resolutionHash.toLowerCase()) return { error: 'SPEC_HASH_MISMATCH' };
   } catch {
     return { error: 'SPEC_HASH_MISMATCH' };
   }
@@ -256,9 +255,8 @@ function buildAlert(review: DisputeReview, market: Market | null, level: AlertLe
 }
 
 function isSoleAgentSigner(spec: { signers: string[]; threshold: number } | null): boolean {
-  if (!spec) return false;
-  const assessment = assessResolverIndependence({ kind: 'signers', signers: spec.signers, threshold: spec.threshold, disputeWindow: 0 }, controlledKeys(), 1);
-  return assessment.verdict === 'agent_sole' || assessment.verdict === 'agent_majority';
+  if (!spec || spec.threshold !== 1 || spec.signers.length !== 1) return false;
+  return spec.signers[0] === agentSigner().publicKey;
 }
 
 /** Sends whatever alerts this review currently requires. */

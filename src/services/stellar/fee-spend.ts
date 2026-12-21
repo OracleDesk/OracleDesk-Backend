@@ -4,7 +4,6 @@ import { logger } from '../../lib/logger';
 import { prisma } from '../../lib/prisma';
 import { AppError } from '../../middlewares/error.middleware';
 import type { OperationClass } from './fees';
-import type { AgentScope } from '../agent-controls.service';
 
 export interface FeeSpendWindow {
   windowSeconds: number;
@@ -33,18 +32,6 @@ export class FeeSpendBudgetExceeded extends AppError {
 }
 
 const db = () => prisma as any;
-
-/** Reserve the fee budget against the durable outbox row before a write. */
-export async function reserveWriteSpend(
-  _scope: AgentScope,
-  opClass: OperationClass,
-  amount: bigint,
-  reservationId: string,
-): Promise<void> {
-  if (!config.FEE_SPEND_ENFORCE) return;
-  logger.debug({ opClass, amount: amount.toString(), reservationId }, 'reserving fee spend');
-  await reserveSpend(opClass, amount, reservationId);
-}
 
 export function feeSpendWindows(opClass: OperationClass): FeeSpendWindow[] {
   if (!config.FEE_SPEND_BUDGETS_JSON) return [];

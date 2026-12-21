@@ -24,7 +24,7 @@ import { AppError } from '../middlewares/error.middleware';
 
 export type AgentScope = 'MARKET_MAKER' | 'TRADER';
 export type ControlScope = AgentScope | 'ALL';
-export type PauseSource = 'operator' | 'drawdown' | 'chain_paused' | 'chain_mode' | 'trace_policy' | 'failure_breaker' | 'spec_drift' | 'chain_admin' | 'resolution_auto';
+export type PauseSource = 'operator' | 'drawdown' | 'chain_paused' | 'failure_breaker' | 'spec_drift' | 'chain_admin';
 
 export interface ControlHoldRow {
   scope: ControlScope;
@@ -45,8 +45,6 @@ const CAP_ERRORS = new Set([
   'PriceImpactTooHigh',
   'PriceBandExceeded',
 ]);
-const TRACE_POLICY_ERRORS = new Set(['TraceRequired', 'TraceStale', 'TraceConsumed', 'TraceFlagged', 'TraceRegistryCallFailed']);
-const TRACE_MISMATCH_ERRORS = new Set(['TraceDecisionMismatch', 'TraceAgentMismatch', 'TraceMismatch']);
 
 export class AgentPausedError extends AppError {
   constructor(scope: AgentScope, details: { reason?: string; until?: Date; source?: string }) {
@@ -613,16 +611,6 @@ export async function recordChainWriteOutcome(
         .catch(() => undefined);
     }
     if (contractError && CAP_ERRORS.has(contractError)) return;
-    if (contractError && TRACE_POLICY_ERRORS.has(contractError)) return;
-    if (contractError && TRACE_MISMATCH_ERRORS.has(contractError)) {
-      await placeControlHold('TRADER', { source: 'trace_policy', reason: `decision trace mismatch: ${contractError}` });
-      logger.error({ contractError, scope }, 'trace-backed trade integrity check failed');
-      return;
-    }
-    if (contractError === 'EmergencyMode') {
-      await placeControlHold('ALL', { source: 'chain_mode', reason: `Treasury returned EmergencyMode during a ${scope} write` });
-      return;
-    }
     if (contractError === 'Paused') {
       await pauseAgent('ALL', {
         source: 'chain_paused',
@@ -648,7 +636,10 @@ export async function recordChainWriteOutcome(
 // ─── Cycle gate and on-chain pause detection ─────────────────────────────────
 
 /**
- * Pauses ALL when market-core or the treasury blocks every agent operation.
+ * Pauses ALL when market-core reports `paused`, and lifts a `chain_paused`
+ * pause once it doesn't. The treasury has no pause view, so a treasury pause is
+ * only noticed through the `Paused` error (recordChainWriteOutcome); this
+ * re-check may lift it early, and the next write then pauses again.
  * Best effort: an unreachable RPC leaves the current state alone.
  */
 export async function syncChainPause(): Promise<void> {
@@ -660,13 +651,6 @@ export async function syncChainPause(): Promise<void> {
       await pauseAgent('ALL', { source: 'chain_paused', actor: 'system', reason: 'market-core is paused on-chain' });
       return;
     }
-    const gate = await import('./treasury-gate.service');
-    const treasury = await gate.readTreasuryGate();
-    if (treasury.mode === 'Paused' || treasury.mode === 'Emergency') {
-      await placeControlHold('ALL', { source: 'chain_mode', reason: `treasury mode ${treasury.mode}` });
-      return;
-    }
-    await releaseControlHold('ALL', 'chain_mode', 'system', 'treasury mode allows agent operations');
     const [all] = await readRows(['ALL']);
     if (all && isActivePause(all, new Date()) && all.source === 'chain_paused') {
       await resumeAgent('ALL', { actor: 'system', reason: 'market-core is no longer paused' });
@@ -702,12 +686,5 @@ export async function controlsOverview(now = new Date()) {
       holds: scopeHolds,
     };
   });
-  let treasury: unknown = null;
-  try {
-    const gate = await import('./treasury-gate.service');
-    treasury = await gate.readTreasuryGate();
-  } catch (err) {
-    treasury = { unavailable: true, message: err instanceof Error ? err.message : String(err) };
-  }
-  return { scopes, events, treasury };
+  return { scopes, events };
 }

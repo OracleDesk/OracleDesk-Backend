@@ -345,15 +345,3 @@ export interface SubscriptionAccess {
   accessType: 'FREE_PREVIEW' | 'PER_TRACE' | 'DAILY_PASS' | 'NO_ACCESS';
   expiresAt?: Date;
 }
-
-// ─── Jod types ───
-export interface JobRecord {
-  status: JobStatus;
-  startedAt: Date;
-  completedAt?: Date;
-  marketId?: string;
-  onChainMarketId?: string | null;
-  question?: string;
-  category?: MarketCategory;
-  error?: string;
-}

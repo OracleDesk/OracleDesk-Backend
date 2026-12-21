@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import { getTracePublication, listFailedTracePublications, postAbandonTracePublication, postBulkRequeueTracePublications, postRequeueTracePublication } from '../controllers/trace-publication-admin.controller';
 import { requireAuth, requirePermission, requireStepUp } from '../middlewares/auth.middleware';
 import { cachePolicy } from '../middlewares/cache.middleware';
 import { getPortfolio, getPositions } from '../controllers/portfolio.controller';
@@ -14,12 +13,10 @@ import {
   getAdminRoles,
   getAdmins,
   getAgentControls,
-  getResolutionApprovalDecisions,
   getAgentKeys,
   getAgentDecisions,
   getAgentDecisionCycles,
   getAgentDecisionCycleFunnel,
-  getCronRuns,
   getReconciliationRun,
   getSpecCompat,
   getChainSigningKeys,
@@ -29,7 +26,6 @@ import {
   getChainFeesReport,
   getExecutionQuality,
   pauseAgentControl,
-  pauseResolutionAutoApproval,
   postGrantAdmin,
   postRevokeAdmin,
   resumeAgentControl,
@@ -51,18 +47,11 @@ import {
   setLlmModelDemotion,
   listForeignTraceCopies,
   acknowledgeForeignTraceCopy,
-  revokeSubscription,
 } from '../controllers/admin.controller';
 
 const router = Router();
 
 router.use(requireAuth);
-
-router.get('/trace-publications', requirePermission('admin.read'), listFailedTracePublications);
-router.get('/trace-publications/:id', requirePermission('admin.read'), getTracePublication);
-router.post('/trace-publications/requeue', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postBulkRequeueTracePublications);
-router.post('/trace-publications/:id/requeue', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postRequeueTracePublication);
-router.post('/trace-publications/:id/abandon', requirePermission('trace_publication.manage', { audit: false }), requireStepUp, postAbandonTracePublication);
 
 // Admin management (#49). Reading the admin list and audit trail requires
 // step-up; grant/revoke additionally require admin.manage. The service writes
@@ -85,8 +74,6 @@ router.post('/treasury/operations/:id/submit', requirePermission('treasury.opera
 router.post('/treasury/operations/:id/record', requirePermission('treasury.operate'), requireStepUp, recordTreasuryOperation);
 router.post('/treasury/operations/:id/cancel', requirePermission('treasury.operate'), requireStepUp, cancelTreasuryOperation);
 router.get('/agents/controls', requirePermission('agents.manage'), getAgentControls);
-router.get('/resolution/auto-approval/decisions', requirePermission('admin.read'), getResolutionApprovalDecisions);
-router.post('/resolution/auto-approval/pause', requirePermission('agents.manage'), pauseResolutionAutoApproval);
 router.get('/agents/keys', requirePermission('agents.manage'), getAgentKeys);
 router.get('/agent-decisions', requirePermission('admin.read'), getAgentDecisions);
 router.get('/agent-decisions/cycles', requirePermission('admin.read'), getAgentDecisionCycles);
@@ -100,7 +87,6 @@ router.get('/portfolio/positions', requirePermission('admin.read'), cachePolicy(
 router.get('/crons/:job/runs', requirePermission('admin.read'), getCronRuns);
 router.get('/fees', requirePermission('admin.read'), getChainFeesReport);
 router.get('/execution-quality', requirePermission('admin.read'), getExecutionQuality);
-router.get('/price-markets/health', requirePermission('admin.read'), getPriceMarketsHealth);
 router.get('/disputes', requirePermission('disputes.manage'), getDisputes);
 router.post('/disputes/:id/ack', requirePermission('disputes.manage'), ackDispute);
 router.post('/disputes/:id/cancel-tx', requirePermission('disputes.manage'), cancelDisputeTx);
@@ -112,7 +98,6 @@ router.get('/reconciliation/runs/:id', requirePermission('reconciliation.run'), 
 router.post('/reconciliation/run', requirePermission('reconciliation.run'), triggerReconciliationRun);
 // Spec compatibility report from the boot gate (#34): read-only diagnostics.
 router.get('/chain/spec-compat', requirePermission('admin.read'), getSpecCompat);
-router.post('/chain/spec-compat/ack', requirePermission('admin.manage'), requireStepUp, ackSpecCompat);
 // Agent trace signing keys (#273): permission- and step-up-guarded only.
 router.get('/chain/signing-keys', requirePermission('chain.signing_keys'), requireStepUp, getChainSigningKeys);
 router.post('/chain/signing-keys/register', requirePermission('chain.signing_keys'), requireStepUp, registerChainSigningKey);
@@ -123,12 +108,6 @@ router.get('/llm/canary', requirePermission('admin.read'), getLlmCanary);
 router.post('/llm/canary/demotion', requirePermission('agents.manage'), requireStepUp, setLlmModelDemotion);
 router.get('/trace-audit/foreign-copies', requirePermission('admin.read'), listForeignTraceCopies);
 router.post('/trace-audit/foreign-copies/:id/ack', requirePermission('admin.read'), requireStepUp, acknowledgeForeignTraceCopy);
-
-// #437: revokes a subscription and every unexpired entitlement token issued
-// against it. requirePermission + requireStepUp match the other refund.*
-// actions; idempotent() plus the conditional ACTIVE->REVOKED update make a
-// double click revoke exactly once.
-router.post('/subscriptions/:id/revoke', requirePermission('refund.approve'), requireStepUp, idempotent(), revokeSubscription);
 
 // Portfolio risk snapshots (#280)
 import { getRiskPortfolio, getRiskPortfolioHistory, runRiskPortfolio } from '../controllers/risk.controller';

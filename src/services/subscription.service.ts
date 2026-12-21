@@ -13,7 +13,7 @@ import { config } from '../config';
 import { currentPrice, formatPrice as formatScheduledPrice, priceAt, upcomingChange } from './pricing';
 import { CONTRACTS, PAYMENTS_RECIPIENT } from '../config/contracts';
 import { decimalToBigint, formatUsdc, toDisplayUsdc } from '../lib/amounts';
-import { evaluateTransfer, getTxFacts, selectClaimableTransfers } from './payment-verification.service';
+import { selectClaimableTransfers, verifyUsdcTransfer } from './payment-verification.service';
 import { claimTransferEvents } from './payment-claims.service';
 import { issueReceiptInTx } from './receipt.service';
 import { AppError } from '../middlewares/error.middleware';
@@ -24,7 +24,6 @@ import { DAY_MS, chargeDayFor, ledgerCloseDate, ledgerDay, utcDayKey, utcDayStar
 import { notifyUser } from '../lib/socket-auth';
 import { discoverTracePrice } from './x402-discovery.service';
 import { formatTraceVerdict } from './trace-audit.service';
-import { pruneExpiredEntitlementTokens, revokeSubscriptionEntitlements } from './entitlement/access.service';
 
 /** Daily pass price in 7-decimal USDC base units (DAILY_PASS_PRICE_RAW). */
 export const DAILY_PASS_PRICE_RAW = BigInt(config.DAILY_PASS_PRICE_RAW);
@@ -644,16 +643,6 @@ export async function settleVerifiedTransfer(
     },
   });
 
-  // #438: records the verdict stored at purchase time (no live RPC check
-  // inside this transaction — the stored column is enough to later tell a
-  // purchase made before a flag from one made after it; a future refund
-  // issue reads this).
-  let verdictAtPurchase: string | null = null;
-  if (traceId) {
-    const traceRow = await tx.reasoningTrace.findUnique({ where: { id: traceId }, select: { verdict: true } });
-    verdictAtPurchase = traceRow?.verdict ?? 'UNKNOWN';
-  }
-
   const paymentEvent = await tx.paymentEvent.create({
     data: {
       userId,
@@ -682,7 +671,6 @@ export async function settleVerifiedTransfer(
         perTraceExceeded: allowance.perTraceExceeded,
         allowanceDay: utcDayKey(allowance.day),
         allowanceDayInferred: charge.inferred,
-        ...(verdictAtPurchase !== null ? { verdictAtPurchase } : {}),
       } as any,
     },
   });
@@ -754,7 +742,7 @@ export async function recordPayment(params: {
   // Phase A (unlocked, #305): fetch immutable chain facts and evaluate against
   // caller expectations before opening any database transaction or taking
   // advisory locks, so RPC slowness can never pin Postgres pool connections.
-  const facts = await getTxFacts(txHash, { userId });
+  const facts = await getTxFacts(txHash);
   const transfer = evaluateTransfer(facts, {
     txHash,
     token:     CONTRACTS.usdc,
@@ -776,7 +764,7 @@ export async function recordPayment(params: {
         const existing = await existingClaimResult(tx, txHash, userId);
         if (existing) return { subscription: existing, transfer: null, replay: true };
 
-        const transfer = evaluateTransfer(facts, {
+        const transfer = await verifyUsdcTransfer({
           txHash,
           token:     CONTRACTS.usdc,
           from:      walletAddress,
@@ -838,17 +826,12 @@ export async function recordPayment(params: {
   );
   // Only after the transaction committed: a rolled-back payment must not be announced.
   // The idempotent re-submit paths above return earlier and never reach this.
-  // Frontend contract (#413): status, paymentId, lowercase txHash and ISO dates are required.
-  const expiresAt = subscription.endsAt ?? subscription.expiresAt;
   notifyUser(userId, 'PAYMENT_CONFIRMED', {
-    status: 'CONFIRMED',
-    paymentId: subscription.id,
     subscriptionId: subscription.id,
     type,
-    txHash: txHash.toLowerCase(),
+    txHash,
     amountRaw: transfer.amount.toString(),
-    confirmedAt: new Date().toISOString(),
-    ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}),
+    expiresAt: subscription.endsAt ?? subscription.expiresAt,
   });
   return subscription;
 }
@@ -862,13 +845,7 @@ export async function recordPayment(params: {
 export async function getTracWithAccessControl(
   traceId: string,
   userId?: string,
-  /**
-   * The access type a verified entitlement token actually carries (#437),
-   * or null when no entitlement access applies. No longer a boolean that
-   * always implied DAILY_PASS — a PER_TRACE pass's token must report
-   * PER_TRACE, not a hard-coded daily pass.
-   */
-  entitlementAccessType: 'DAILY_PASS' | 'PER_TRACE' | null = null,
+  entitlementAccess = false,
 ): Promise<any> {
   const trace = await prisma.reasoningTrace.findUnique({
     where: { id: traceId },
@@ -879,8 +856,8 @@ export async function getTracWithAccessControl(
 
   // Determine access level
   let access: SubscriptionAccess = { hasAccess: false, accessType: 'FREE_PREVIEW' };
-  if (entitlementAccessType) {
-    access = { hasAccess: true, accessType: entitlementAccessType };
+  if (entitlementAccess) {
+    access = { hasAccess: true, accessType: 'DAILY_PASS' };
   } else if (userId) {
     const fullAccess = await checkAccess(userId, traceId);
     access = fullAccess;
@@ -891,53 +868,8 @@ export async function getTracWithAccessControl(
     : null;
   const verdict = formatTraceVerdict(trace as any);
 
-  // #438: a verdict no older than TRACE_SALE_VERDICT_MAX_AGE_SECS decides
-  // whether this trace may still be sold/served as premium content, so a
-  // stale stored VALID cannot sell a trace flagged minutes ago.
-  const { resolveTraceSale } = await import('./trace-sale-policy');
-  const sale = await resolveTraceSale(trace as any);
-  const withdrawn = sale.action.kind === 'refuse';
-  const saleWarning = sale.action.kind === 'sell' && sale.action.warn;
-
   if (access.hasAccess) {
-    return { ...trace, audit, verdict, accessLevel: access.accessType, withdrawn, saleWarning };
-  }
-
-  if (withdrawn) {
-    // Refused: no per-trace price or x402 requirements, and no discovery
-    // call — the daily pass offer stays since the pass is global.
-    const dailyPass = await currentPrice();
-    const nextPrice = await upcomingChange();
-    return {
-      id:                  trace.id,
-      marketId:            trace.marketId,
-      market:              trace.market,
-      agentType:           trace.agentType,
-      decisionType:        trace.decisionType,
-      probabilityEstimate: trace.probabilityEstimate,
-      marketProbability:   trace.marketProbability,
-      edge:                trace.edge,
-      confidenceInterval:  trace.confidenceInterval,
-      sourcesUsed:         trace.previewSources,
-      provenance:          { summary: summarizeProvenance(trace.provenance) },
-      verified:            trace.verified,
-      audit,
-      verdict,
-      onChainTraceId:      trace.onChainTraceId,
-      createdAt:           trace.createdAt,
-      accessLevel:         'FREE_PREVIEW',
-      lockedFields:        ['fullSources', 'hedgeConditions', 'hedgePredicates', 'betFraction', 'betSizeUsdc', 'provenance.llm', 'provenance.generator'],
-      sale: { status: 'BLOCKED', reason: sale.verdict.kind, verdict: sale.verdict },
-      unlockPriceRaw:      null,
-      unlockPrice:         null,
-      unlockPriceStatus:   'blocked',
-      paymentRequirements: null,
-      dailyPassPriceRaw:   dailyPass.dailyPassPriceRaw.toString(),
-      dailyPassPrice:      formatScheduledPrice(dailyPass.dailyPassPriceRaw),
-      dailyPassCoversTrace: false,
-      priceScheduleVersion: dailyPass.version,
-      nextPriceChange: nextPrice?.effectiveAt ?? null,
-    };
+    return { ...trace, audit, verdict, accessLevel: access.accessType };
   }
 
   const dailyPass = await currentPrice();
@@ -983,36 +915,16 @@ export async function getTracWithAccessControl(
  * Called by a scheduled cron job.
  */
 export async function expireStaleSubscriptions(now = new Date()): Promise<number> {
-  const staleWhere = {
-    status: 'ACTIVE' as const,
-    OR: [
-      { endsAt: { lte: now } },
-      { endsAt: null, expiresAt: { lte: now } },
-    ],
-  };
-  // #437: ids are needed to revoke each subscription's outstanding
-  // entitlement tokens, so read them before the update instead of relying
-  // on updateMany's count alone.
-  const stale = await prisma.subscription.findMany({ where: staleWhere, select: { id: true } });
-  if (stale.length === 0) return 0;
-
-  const { count } = await prisma.subscription.updateMany({ where: staleWhere, data: { status: 'EXPIRED' } });
-
-  for (const { id } of stale) {
-    try {
-      await revokeSubscriptionEntitlements(id, 'subscription_expired', now);
-    } catch (err) {
-      logger.error({ err, subscriptionId: id }, 'Failed to revoke entitlements for an expired subscription');
-    }
-  }
-
-  // Housekeeping: drop long-expired token rows; capped well past any token's
-  // real lifetime so a clock skew between workers can never drop a live row.
-  try {
-    await pruneExpiredEntitlementTokens(new Date(now.getTime() - 24 * 60 * 60 * 1000));
-  } catch (err) {
-    logger.warn({ err }, 'Could not prune expired entitlement tokens');
-  }
+  const { count } = await prisma.subscription.updateMany({
+    where: {
+      status: 'ACTIVE',
+      OR: [
+        { endsAt: { lte: now } },
+        { endsAt: null, expiresAt: { lte: now } },
+      ],
+    },
+    data: { status: 'EXPIRED' },
+  });
 
   if (count > 0) logger.info({ count }, 'Expired stale subscriptions');
   return count;

@@ -1,7 +1,6 @@
 import { logger } from '../lib/logger';
 import { escalateOpenReviews, pollProposals } from '../services/dispute-monitor.service';
 import { scheduleJob } from './registry';
-import { runAutoApproval } from '../services/resolution-approval.service';
 
 /**
  * Dispute monitor crons (#92).
@@ -20,10 +19,5 @@ export function startDisputeCron(): void {
     const result = await pollProposals();
     if (result.created > 0 || result.closed > 0) logger.info(result, 'Dispute cron: polling pass');
     return { outcome: 'SUCCESS', counters: { created: result.created, closed: result.closed } };
-  });
-
-  scheduleJob('resolution-auto-approval', async () => {
-    const result = await runAutoApproval();
-    return { outcome: 'SUCCESS', counters: result };
   });
 }

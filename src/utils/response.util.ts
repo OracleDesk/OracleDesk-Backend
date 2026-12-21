@@ -1,12 +1,8 @@
-import type { Request, Response, NextFunction, RequestHandler } from 'express';
+import type { Response } from 'express';
 import { currentContext } from '../lib/context';
 import type { ApiResponse, ApiError, PaginationMeta } from '../types';
 import { canonicalJson, sha256Hex } from './hash.util';
 import { checkETagMatch } from './etag.util';
-
-export function asyncHandler(handler: (req: Request, res: Response, next: NextFunction) => Promise<unknown>): RequestHandler {
-  return (req, res, next) => { void Promise.resolve(handler(req, res, next)).catch(next); };
-}
 
 /**
  * Send a successful 2xx response
