@@ -1,5 +1,6 @@
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
+import { withAdvisoryLock } from '../lib/advisory-lock';
 
 export type CronOutcome = 'success' | 'failure';
 
@@ -33,6 +34,8 @@ export interface JobResult {
 
 export interface ScheduleJobOptions {
   timeoutMs?: number;
+  /** Use a Postgres advisory lock to prevent this job running on multiple replicas. */
+  clusterLock?: boolean;
 }
 
 export interface CronRunRecord {
@@ -378,6 +381,11 @@ export async function executeJobTick(
     try {
       signal.throwIfAborted();
       let res: JobResult | void;
+      const run = async (): Promise<JobResult | void> => {
+        if (!opts?.clusterLock) return fn({ signal, cycleId });
+        const lock = await withAdvisoryLock(`cron:${name}`, () => fn({ signal, cycleId }));
+        return lock.acquired ? lock.value : { outcome: 'SKIPPED_LOCK_HELD' };
+      };
       if (handle) {
         let onAbort: (() => void) | undefined;
         const abortPromise = new Promise<never>((_, reject) => {
@@ -385,12 +393,12 @@ export async function executeJobTick(
           signal.addEventListener('abort', onAbort, { once: true });
         });
         try {
-          res = await Promise.race([fn({ signal, cycleId }), abortPromise]);
+          res = await Promise.race([run(), abortPromise]);
         } finally {
           if (onAbort) signal.removeEventListener('abort', onAbort);
         }
       } else {
-        res = await fn({ signal, cycleId });
+        res = await run();
       }
       if (res && typeof res === 'object') {
         if (res.outcome) outcome = res.outcome;

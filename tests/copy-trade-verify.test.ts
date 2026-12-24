@@ -45,7 +45,9 @@ function makeReader(
     async getTransaction(hash: string) {
       return {
         status,
-        txHash: hash,
+        txHash: envelope?.switch().name === 'envelopeTypeTxFeeBump'
+          ? TransactionBuilder.fromXDR(envelope.toXDR('base64'), Networks.TESTNET).hash().toString('hex')
+          : hash,
         ledger: 4951600,
         resultMetaXdr: { events },
         envelopeXdr: envelope,
@@ -296,25 +298,30 @@ test('rejects a failed transaction, wrong market, wrong trader, opposite outcome
 });
 
 test('accepts a fee-bump wrapped buy', async () => {
-  const txHash = '44'.repeat(32);
   const inner = buyEnvelope({ trader: TRADER_ADDR });
+  const txHash = TransactionBuilder.fromXDR(inner.toXDR('base64'), Networks.TESTNET).hash().toString('hex');
   const feePayer = Keypair.random().publicKey();
   const feeBump = feeBumpEnvelope(inner, feePayer);
+  const outerHash = TransactionBuilder.fromXDR(feeBump.toXDR('base64'), Networks.TESTNET).hash().toString('hex');
 
   const reader = makeReader(rpc.Api.GetTransactionStatus.SUCCESS, [BASE_TRADE_EVENT], feeBump);
 
-  const result = await verifyCopyTradeTx(
-    {
-      txHash,
-      trader: TRADER_ADDR,
-      onChainMarketId: 0n,
-      outcome: 'Yes',
-      maxCollateral: 200_000_000n,
-    },
-    reader,
-  );
+  const expected = {
+    txHash,
+    trader: TRADER_ADDR,
+    onChainMarketId: 0n,
+    outcome: 'Yes',
+    maxCollateral: 200_000_000n,
+  } as const;
 
-  assert.equal(result.collateral, 100_000_000n);
+  const byInnerHash = await verifyCopyTradeTx(expected, reader);
+  const byOuterHash = await verifyCopyTradeTx({ ...expected, txHash: outerHash }, reader);
+
+  assert.equal(byInnerHash.collateral, 100_000_000n);
+  assert.equal(byInnerHash.txHash, txHash);
+  assert.equal(byInnerHash.outerTxHash, outerHash);
+  assert.equal(byOuterHash.txHash, txHash);
+  assert.equal(byOuterHash.outerTxHash, outerHash);
 });
 
 test('accepts a smart-wallet routed buy based on the Trade event trader', async () => {
@@ -365,6 +372,7 @@ test('rejects reuse of a txHash across two copy trades and confirm is idempotent
           amountRaw: '200000000',
           status: CopyTradeStatus.PENDING,
           txHash: null,
+          outerTxHash: null,
           market: { onChainMarketId: 0n },
         },
       ],
@@ -378,6 +386,7 @@ test('rejects reuse of a txHash across two copy trades and confirm is idempotent
           amountRaw: '200000000',
           status: CopyTradeStatus.PENDING,
           txHash: null,
+          outerTxHash: null,
           market: { onChainMarketId: 0n },
         },
       ],
@@ -387,7 +396,16 @@ test('rejects reuse of a txHash across two copy trades and confirm is idempotent
   const mockPrisma = {
     copyTrade: {
       findFirst: async ({ where }: any) => {
-        if (where.id) return mockDb.copyTrades.get(where.id) ?? null;
+        if (typeof where.id === 'string') return mockDb.copyTrades.get(where.id) ?? null;
+        if (where.OR) {
+          for (const ct of mockDb.copyTrades.values()) {
+            const matchesHash = where.OR.some((condition: any) => {
+              const field = Object.keys(condition)[0];
+              return condition[field] === ct[field];
+            });
+            if (matchesHash && ct.id !== where.id?.not) return ct;
+          }
+        }
         if (where.txHash) {
           for (const ct of mockDb.copyTrades.values()) {
             if (ct.txHash === where.txHash && ct.id !== where.id?.not) return ct;
@@ -403,9 +421,14 @@ test('rejects reuse of a txHash across two copy trades and confirm is idempotent
       updateMany: async ({ where, data }: any) => {
         const ct = mockDb.copyTrades.get(where.id);
         const validStatus = where.status.in.includes(ct?.status);
-        const validHash = where.OR.some((condition: any) =>
-          condition.txHash === null ? ct?.txHash == null : condition.txHash === ct?.txHash,
-        );
+        const validHash = where.OR.some((condition: any) => {
+          if (condition.AND) return condition.AND.every((part: any) => ct?.[Object.keys(part)[0]] === null);
+          const field = Object.keys(condition)[0];
+          const value = condition[field];
+          return value && typeof value === 'object' && 'in' in value
+            ? value.in.includes(ct?.[field])
+            : ct?.[field] === value;
+        });
         if (!ct || !validStatus || !validHash) return { count: 0 };
         Object.assign(ct, data);
         return { count: 1 };
@@ -447,14 +470,17 @@ test('copy-trade transition refuses to overwrite a row that already left an open
     userId: 'u-test',
     status: CopyTradeStatus.PENDING,
     txHash: null,
+    outerTxHash: null,
   };
   const mockPrisma = {
     copyTrade: {
       updateMany: async ({ where, data }: any) => {
         const statusMatches = where.status.in.includes(row.status);
-        const hashMatches = where.OR.some((condition: any) =>
-          condition.txHash === null ? row.txHash === null : condition.txHash === row.txHash,
-        );
+        const hashMatches = where.OR.some((condition: any) => {
+          if (condition.AND) return condition.AND.every((part: any) => row[Object.keys(part)[0]] === null);
+          const field = Object.keys(condition)[0];
+          return row[field] === condition[field];
+        });
         if (row.id !== where.id || !statusMatches || !hashMatches) return { count: 0 };
         Object.assign(row, data);
         return { count: 1 };

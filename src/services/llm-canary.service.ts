@@ -220,15 +220,15 @@ export function evaluateDrift(
 
 /**
  * Loads active non-expired demotions from Postgres and updates the in-memory
- * LLM policy overlay.
+ * LLM policy overlay, respecting expiry times.
  */
 export async function syncActiveDemotions(now: Date = new Date()): Promise<number> {
   const rows = await prisma.llmModelDemotion.findMany({
-    where: { active: true, expiresAt: { gt: now } },
-    select: { task: true, provider: true, model: true },
+    where: { active: true },
+    select: { task: true, provider: true, model: true, expiresAt: true },
   });
-  setDemotedModels(rows);
-  return rows.length;
+  setDemotedModels(rows, now);
+  return rows.filter((r) => r.expiresAt > now).length;
 }
 
 /**
@@ -267,7 +267,12 @@ export async function runLlmCanaryPass(opts: CanaryRunOptions = {}): Promise<Can
       let runSpentUsd = 0;
 
       for (const c of probe.cases) {
-        if (budgetSpentUsd >= maxBudgetUsd) break;
+        const maxTokens = Math.min(512, spec.maxTokens);
+        const estimatedInputTokens = Math.ceil((probe.system.length + c.prompt.length) / 4);
+        const estimatedCallUsd = estimateCallUsd(estimatedInputTokens, maxTokens);
+        if (budgetSpentUsd + estimatedCallUsd > maxBudgetUsd) break;
+        budgetSpentUsd += estimatedCallUsd;
+        runSpentUsd += estimatedCallUsd;
         sampleCount++;
         try {
           const completion = await provider.complete(spec, {
@@ -275,13 +280,18 @@ export async function runLlmCanaryPass(opts: CanaryRunOptions = {}): Promise<Can
             system: probe.system,
             user: c.prompt,
             mode: probe.mode,
-            maxTokens: Math.min(512, spec.maxTokens),
-            ctx: { purpose: 'canary', priority: 'cron', isolated: true },
+            maxTokens,
+            ctx: { purpose: 'canary', priority: 'cron' },
           });
           if (completion.servedModel) servedModel = completion.servedModel;
-          const callUsd = estimateCallUsd(completion.usage?.inputTokens, completion.usage?.outputTokens);
-          runSpentUsd += callUsd;
-          budgetSpentUsd += callUsd;
+          const callUsd = completion.usage
+            ? estimateCallUsd(
+                completion.usage.inputTokens ?? estimatedInputTokens,
+                completion.usage.outputTokens ?? maxTokens,
+              )
+            : estimatedCallUsd;
+          runSpentUsd += callUsd - estimatedCallUsd;
+          budgetSpentUsd += callUsd - estimatedCallUsd;
           const res = c.validate(completion.text);
           if (res.passed) passCount++;
           scores.push(res.score);

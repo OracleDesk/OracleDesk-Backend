@@ -1,3 +1,4 @@
+import { promoteCallerClass } from '../lib/context';
 import { named } from '../utils/named.util';
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
@@ -102,6 +103,8 @@ function requireServiceAuthImpl(opts: { now?: () => number } = {}): RequestHandl
       reject('signature');
       return;
     }
+    // #412: an HMAC-verified service call is the only non-user path that raises the class.
+    promoteCallerClass('interactive', 'service');
     next();
   };
 }

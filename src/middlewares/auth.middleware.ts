@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { previousSecret, secret } from '../config/secrets';
 import { sendError } from '../utils/response.util';
-import { currentContext } from '../lib/context';
+import { currentContext, promoteCallerClass } from '../lib/context';
 import { logger } from '../lib/logger';
 import { prisma } from '../lib/prisma';
 import {
@@ -89,15 +89,14 @@ export function verifyAccessToken(token: string): { user?: JwtPayload; error?: A
   }
 }
 
-/** Tag the request's log context with the caller (mutates this request's own store object). */
+/**
+ * Tag the request's log context with the verified caller (mutates this request's
+ * own store object) and raise its RPC class. Only called after a token verifies (#412).
+ */
 function setContextUser(userId: string): void {
   const ctx = currentContext();
-  if (ctx) {
-    ctx.userId = userId;
-    if (!ctx.callerClass || ctx.callerClass === 'public') {
-      ctx.callerClass = 'interactive';
-    }
-  }
+  if (ctx) ctx.userId = userId;
+  promoteCallerClass('interactive', 'bearer');
 }
 
 /**

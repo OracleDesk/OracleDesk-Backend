@@ -74,11 +74,15 @@ export const DEFAULT_CALL_CONTEXT: CallContext = { purpose: 'unspecified', prior
 export const PURPOSE_CLASS: Record<string, PurposeClass> = {
   dispute_review: 'dispute',
   admin_generation: 'admin',
+  admin_forecast: 'admin',
   admin_trace_hedge: 'admin',
   eval: 'admin',
   market_generation: 'generation',
   forecast: 'forecast',
+  trader_forecast: 'forecast',
   trace_hedge: 'hedge',
+  trader_trace_hedge: 'hedge',
+  canary: 'canary',
 };
 
 /** Maps a CallContext to its PurposeClass; priority 'admin' maps to 'admin' and unknown purposes to 'other'. */
@@ -179,6 +183,7 @@ export function resolveClassPolicyFromConfig(
     generation: { ...DEFAULT_CLASS_POLICY.generation },
     forecast: { ...DEFAULT_CLASS_POLICY.forecast },
     hedge: { ...DEFAULT_CLASS_POLICY.hedge },
+    canary: { ...DEFAULT_CLASS_POLICY.canary },
     other: { ...DEFAULT_CLASS_POLICY.other },
   };
   if (!rawJson || !rawJson.trim()) return base;
@@ -488,19 +493,6 @@ export async function withLease<T>(
   fn: (lease: Lease) => Promise<{ value: T; usage: Usage | null }>,
   opts: { signal?: AbortSignal; classify?: (err: unknown) => Classified } = {},
 ): Promise<T> {
-  if (ctx?.isolated) {
-    const syntheticLease: Lease = {
-      id: 'isolated',
-      provider,
-      ctx,
-      day: new Date().toISOString().slice(0, 10),
-      estimate: estimatedTokens,
-      probe: false,
-      local: true,
-    };
-    const res = await fn(syntheticLease);
-    return res.value;
-  }
   const lease = await acquire(provider, ctx ?? DEFAULT_CALL_CONTEXT, estimatedTokens, { signal: opts.signal });
   let result: { value: T; usage: Usage | null };
   try {

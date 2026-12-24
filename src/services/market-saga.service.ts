@@ -27,6 +27,7 @@ import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import type { MarketGenerationRun, GenerationRunState } from '@prisma/client';
 import { prisma } from '../lib/prisma';
+import { reviveTracePublicationsForMarket } from './market-landing.service';
 import { logger } from '../lib/logger';
 import { config } from '../config';
 import { AppError } from '../middlewares/error.middleware';
@@ -91,6 +92,7 @@ export interface RunContext {
   run: MarketGenerationRun;
   outputs: RunOutputs;
   priority: Priority;
+  signal?: AbortSignal;
 }
 
 interface StepResult {
@@ -110,10 +112,16 @@ export class FencedOutError extends Error {
   }
 }
 
-// Test fault injection: runs before the named state's step.
-const sagaFaultHooks = new Map<string, (run: MarketGenerationRun) => Promise<void>>();
+/**
+ * Test fault injection. 'beforeStep' runs before the named state's step;
+ * 'afterEffect' runs after the step returned (its side effects are done) and
+ * before the fenced transition that records them.
+ */
+export type SagaFaultPhase = 'beforeStep' | 'afterEffect';
+type SagaFaultHook = (run: MarketGenerationRun, phase: SagaFaultPhase) => Promise<void>;
+const sagaFaultHooks = new Map<string, SagaFaultHook>();
 
-export function setSagaFaultHook(step: string, fn: ((run: MarketGenerationRun) => Promise<void>) | null): void {
+export function setSagaFaultHook(step: string, fn: SagaFaultHook | null): void {
   if (!fn) sagaFaultHooks.delete(step);
   else sagaFaultHooks.set(step, fn);
 }
@@ -178,7 +186,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
     const signals = await loadSignalSnapshot(snapshotId);
     let generated;
     try {
-      generated = await generateMarketQuestion(signals, genContext(ctx.priority));
+      generated = await generateMarketQuestion(signals, genContext(ctx.priority), { signal: ctx.signal });
     } catch (err) {
       if (err instanceof LlmBudgetExceeded) {
         if (await claimDailyOnce('budget-exceeded')) {
@@ -195,7 +203,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
       return skip('GENERATION_FAILED', { error: err instanceof Error ? err.message : String(err) });
     }
 
-    const { proposal, provenance, groundingSignals } = generated;
+    const { proposal, provenance, groundingSignals, grounding } = generated;
     const evidence = evidenceFromSignals(groundingSignals.length > 0 ? groundingSignals : signals.news.slice(0, 3));
     return {
       outputs: {
@@ -203,8 +211,9 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         proposalProvenance: { ...provenance, signalSnapshotHash: hashSignals(signals) },
         signalSnapshotId: snapshotId,
         snapshotTakenLate: late || undefined,
-        // signals.id values, not the prompt-local labels (n1, f1…).
-        groundingSignalIds: groundingSignals.map((s: any) => s.signalId),
+        // signals.id values next to their prompt-local labels (n1, f1…) (#463).
+        grounding,
+        groundingSignalIds: grounding.map((g) => g.signalId),
         evidence,
         // #223: the weight set that scored `evidence`, recorded in the trace.
         sourceWeightSet: signals.weightSet ?? null,
@@ -311,7 +320,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
     });
     const existingMarketId = ctx.run.marketId ?? linkedRun?.marketId;
     if (existingMarketId) return { outputs: { marketId: existingMarketId }, next: 'MARKET_PERSISTED' };
-    const { proposal, seedDecision, seedPolicy, proposalProvenance, resolutionDetails, reservationId } = ctx.outputs;
+    const { proposal, seedDecision, seedPolicy, proposalProvenance, resolutionDetails, reservationId, groundingSignalIds } = ctx.outputs;
     await extendLease(reservationId).catch(() => {});
 
     // The market row, the reservation commit and run.marketId share one
@@ -326,6 +335,8 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         proposalProvenance,
         resolutionDetails,
         tx,
+        undefined,
+        groundingSignalIds,
       );
       await tx.market.update({ where: { id: created.id }, data: { seedPolicy: seedPolicy as object } });
       await commitReservation(reservationId, created.id, tx);
@@ -387,7 +398,10 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         txHash: ctx.outputs.chainTxHash ?? null,
       });
       if (found !== null) {
-        await prisma.market.update({ where: { id: market.id }, data: { onChainMarketId: found, status: 'ACTIVE' } });
+        await prisma.$transaction(async (tx) => {
+          await tx.market.update({ where: { id: market.id }, data: { onChainMarketId: found, status: 'ACTIVE' } });
+          await reviveTracePublicationsForMarket(market.id, tx);
+        });
         return { outputs: { onChainMarketId: found.toString() }, next: 'CHAIN_CONFIRMED' };
       }
     }
@@ -415,7 +429,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         sourceWeightSet: sourceWeightSet ?? undefined,
       } as any,
       { purpose: ctx.priority === 'admin' ? 'admin_trace_hedge' : 'trace_hedge', priority: ctx.priority },
-      { upstreamProvenance: proposalProvenance ? [proposalProvenance] : [] },
+      { signal: ctx.signal, upstreamProvenance: proposalProvenance ? [proposalProvenance] : [] },
     );
     return {
       outputs: {
@@ -446,6 +460,7 @@ export async function startRun(
 ): Promise<string> {
   const run = await prisma.marketGenerationRun.create({
     data: {
+      id: crypto.randomUUID(),
       trigger,
       state: 'STARTED',
       cycleId: opts.cycleId ?? null,
@@ -538,8 +553,9 @@ export async function advance(
       const outputs = { ...((run.outputs as RunOutputs) ?? {}) };
       try {
         const hook = sagaFaultHooks.get(state);
-        if (hook) await hook(run);
-        const result = await stepFn({ run, outputs, priority });
+        if (hook) await hook(run, 'beforeStep');
+        const result = await stepFn({ run, outputs, priority, signal: opts.signal });
+        if (hook) await hook(run, 'afterEffect');
         const merged = jsonSafe({ ...outputs, ...(result.outputs ?? {}) });
         // Never write back a stale in-memory null: leave the column untouched when no step output carries a marketId.
         const marketId = typeof (merged as any).marketId === 'string' ? (merged as any).marketId : (run.marketId ?? undefined);
@@ -561,6 +577,11 @@ export async function advance(
         if (err instanceof FencedOutError) {
           logger.warn({ runId, workerId }, 'Market saga: lease lost; another worker owns the run');
           return (await prisma.marketGenerationRun.findUnique({ where: { id: runId } })) ?? run;
+        }
+        if (opts.signal?.aborted && state === 'CHAIN_CONFIRMED') {
+          // The market is already on-chain; keep this step resumable without
+          // counting cancellation as an attempt failure.
+          break;
         }
         const attempts = run.attempts + 1;
         const permanent = isPermanent(err, attempts);

@@ -24,6 +24,9 @@ export function isHigherCallerClass(a: CallerClass, b: CallerClass): boolean {
   return CALLER_CLASS_RANK[a] > CALLER_CLASS_RANK[b];
 }
 
+/** Verified credentials that may raise an HTTP request's caller class (#412). */
+export type PromotionReason = 'bearer' | 'cookie' | 'service';
+
 export interface RequestContext {
   requestId: string;
   kind: 'http' | 'cron' | 'job' | 'indexer';
@@ -33,6 +36,8 @@ export interface RequestContext {
   job?: string;
   /** RPC traffic priority class carried through AsyncLocalStorage (#300). */
   callerClass?: CallerClass;
+  /** Why an HTTP request was raised above `public` (#412). */
+  callerClassReason?: PromotionReason;
   /**
    * Inbound `X-Request-Id` from the client, retained for log search only.
    * The durable `requestId` above is always server-generated (#236), so an
@@ -137,24 +142,33 @@ export function withCallerClass<T>(cls: CallerClass, fn: () => T): T {
 }
 
 /**
- * Effective RPC caller class for the current async context (#300).
- * Defaults by context kind when no explicit class is set:
- *   http -> interactive (when authenticated) | public
- *   cron | job | indexer -> background
+ * Raise the current HTTP request's caller class after a credential has been
+ * verified (#412). Only raises, never lowers, and never exceeds `interactive`
+ * for HTTP. Call it only after verification succeeds.
+ */
+export function promoteCallerClass(cls: CallerClass, reason: PromotionReason): void {
+  const ctx = als.getStore();
+  if (!ctx || ctx.kind !== 'http') return;
+  const capped: CallerClass =
+    CALLER_CLASS_RANK[cls] > CALLER_CLASS_RANK.interactive ? 'interactive' : cls;
+  const current: CallerClass = ctx.callerClass ?? 'public';
+  if (CALLER_CLASS_RANK[capped] > CALLER_CLASS_RANK[current]) {
+    ctx.callerClass = capped;
+    ctx.callerClassReason = reason;
+  }
+}
+
+/**
+ * Effective RPC caller class for the current async context (#300, #412).
+ * The stored class is authoritative. Without one: http -> public (#412: a
+ * request is never classified as interactive from its headers or userId alone);
+ * cron | job | indexer -> background.
  */
 export function currentCallerClass(): CallerClass {
   const ctx = als.getStore();
   if (!ctx) return 'background';
-  if (ctx.callerClass) {
-    if (ctx.kind === 'http' && ctx.userId && ctx.callerClass === 'public') {
-      return 'interactive';
-    }
-    return ctx.callerClass;
-  }
-  if (ctx.kind === 'http') {
-    return ctx.userId ? 'interactive' : 'public';
-  }
-  return 'background';
+  if (ctx.callerClass) return ctx.callerClass;
+  return ctx.kind === 'http' ? 'public' : 'background';
 }
 
 /** Time-sortable id (uuid v7), e.g. `req_018f...`. */

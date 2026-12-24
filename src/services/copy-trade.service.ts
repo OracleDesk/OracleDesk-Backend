@@ -3,6 +3,7 @@ import { Address, rpc } from '@stellar/stellar-sdk';
 import { prisma as defaultPrisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { CONTRACTS } from '../config/contracts';
+import { config } from '../config';
 import { priceBpsFromRaw, toDisplayUsdc } from '../lib/amounts';
 import { AppError } from '../middlewares/error.middleware';
 import { withTimeout, TimeoutError } from '../lib/resilience';
@@ -10,6 +11,7 @@ import {
   innerTransaction,
   readContractEvents,
   getTransactionReader,
+  transactionHashes,
   TransactionReader,
 } from './stellar/tx-inspect';
 import type { DecodedEvent } from './indexer.service';
@@ -22,13 +24,14 @@ export { CopyTradeStatus };
  * COPY_TRADE_CONFIRMED.
  */
 export function notifyCopyTradeConfirmed(
-  copyTrade: { id: string; userId?: string | null; txHash?: string | null; status: string },
+  copyTrade: { id: string; userId?: string | null; txHash?: string | null; outerTxHash?: string | null; status: string },
   verified: boolean,
 ): void {
   if (!copyTrade.userId) return;
   notifyUser(copyTrade.userId, 'COPY_TRADE_CONFIRMED', {
     copyTradeId: copyTrade.id,
     txHash: copyTrade.txHash ?? null,
+    outerTxHash: copyTrade.outerTxHash ?? null,
     status: copyTrade.status,
     verified,
   });
@@ -41,7 +44,10 @@ export class CopyTradePendingError extends AppError {
 }
 
 export interface VerifiedCopyTrade {
+  /** Hash of the transaction submitted by the follower (the inner hash). */
   txHash: string;
+  /** Network-reported hash. It differs from txHash for fee-bump transactions. */
+  outerTxHash: string;
   ledger: number;
   trader: string;
   onChainMarketId: bigint;
@@ -178,6 +184,7 @@ export function verifyCopyTradeEvidence(
 
   return {
     txHash,
+    outerTxHash: evidence.txHash.toLowerCase(),
     ledger: evidence.ledger,
     trader: expected.trader,
     onChainMarketId: expected.onChainMarketId,
@@ -228,10 +235,15 @@ export async function verifyCopyTradeTx(
     throw new AppError(422, 'COPY_TRADE_TX_FAILED', 'Transaction failed on-chain');
   }
 
+  const hashes = transactionHashes(response, config.STELLAR_NETWORK_PASSPHRASE);
+  if (txHash !== hashes.innerHash && txHash !== hashes.outerHash) {
+    throw new AppError(422, 'COPY_TRADE_TX_HASH_MISMATCH', 'Transaction hash does not match the RPC response');
+  }
+
   // Primary verification evidence: Contract Events
   const parsedEvents = readContractEvents(response);
-  const verified = verifyCopyTradeEvidence(expected, {
-    txHash,
+  const verified = verifyCopyTradeEvidence({ ...expected, txHash: hashes.outerHash }, {
+    txHash: hashes.outerHash,
     ledger: response.ledger,
     events: parsedEvents,
   });
@@ -278,7 +290,7 @@ export async function verifyCopyTradeTx(
     }
   }
 
-  return verified;
+  return { ...verified, txHash: hashes.innerHash, outerTxHash: hashes.outerHash };
 }
 
 export async function transitionCopyTrade(
@@ -288,6 +300,7 @@ export async function transitionCopyTrade(
   data: Prisma.CopyTradeUpdateManyMutationInput,
   options: {
     allowedStatuses?: CopyTradeStatus[];
+    outerTxHash?: string;
     audit?: {
       fromStatus: CopyTradeStatus;
       chainEventId: string;
@@ -300,9 +313,19 @@ export async function transitionCopyTrade(
       where: {
         id: copyTrade.id,
         status: { in: options.allowedStatuses ?? [CopyTradeStatus.PENDING, CopyTradeStatus.CONFIRMING] },
-        OR: [{ txHash: null }, { txHash }],
+        OR: [
+          { txHash: null, outerTxHash: null },
+          { txHash },
+          { outerTxHash: txHash },
+          ...(options.outerTxHash
+            ? [
+                { txHash: options.outerTxHash },
+                { outerTxHash: options.outerTxHash },
+              ]
+            : []),
+        ],
       },
-      data: { ...data, txHash },
+      data: { ...data, txHash, ...(options.outerTxHash ? { outerTxHash: options.outerTxHash } : {}) },
     });
     if (count !== 1) return null;
 
@@ -331,6 +354,7 @@ export async function transitionCopyTrade(
       id: copyTrade.id,
       userId: copyTrade.userId,
       txHash,
+      outerTxHash: updated.outerTxHash,
       status: CopyTradeStatus.EXECUTED,
     }, true);
   }
@@ -371,7 +395,10 @@ export async function confirmCopyTrade(
 
   // Idempotent return if already executed with identical txHash
   if (copyTrade.status === CopyTradeStatus.EXECUTED) {
-    if (copyTrade.txHash?.toLowerCase() === txHash) {
+    if (
+      copyTrade.txHash?.toLowerCase() === txHash ||
+      copyTrade.outerTxHash?.toLowerCase() === txHash
+    ) {
       return copyTrade;
     }
     throw new AppError(
@@ -395,7 +422,7 @@ export async function confirmCopyTrade(
   // Check if txHash has already been consumed by another copy trade
   const duplicate = await prisma.copyTrade.findFirst({
     where: {
-      txHash,
+      OR: [{ txHash }, { outerTxHash: txHash }],
       id: { not: copyTradeId },
     },
   });
@@ -423,7 +450,7 @@ export async function confirmCopyTrade(
       maxCollateral,
     });
 
-    const updated = await transitionCopyTrade(prisma, copyTrade, txHash, {
+    const updated = await transitionCopyTrade(prisma, copyTrade, verified.txHash, {
       status: CopyTradeStatus.EXECUTED,
       collateralRaw: verified.collateral.toString(),
       sharesRaw: verified.shares.toString(),
@@ -434,10 +461,13 @@ export async function confirmCopyTrade(
       confirmedAt: new Date(),
       amount: toDisplayUsdc(verified.collateral),
       failureCode: null,
-    });
+    }, { outerTxHash: verified.outerTxHash });
     if (!updated) {
       const current = await prisma.copyTrade.findUnique({ where: { id: copyTradeId } });
-      if (current?.status === CopyTradeStatus.EXECUTED && current.txHash?.toLowerCase() === txHash) {
+      if (
+        current?.status === CopyTradeStatus.EXECUTED &&
+        (current.txHash?.toLowerCase() === txHash || current.outerTxHash?.toLowerCase() === txHash)
+      ) {
         return current;
       }
       throw new AppError(409, 'COPY_TRADE_STATE_CHANGED', 'Copy trade changed while it was being verified');
@@ -452,7 +482,10 @@ export async function confirmCopyTrade(
       });
       if (!transitioned) {
         const current = await prisma.copyTrade.findUnique({ where: { id: copyTradeId } });
-        if (current?.status === CopyTradeStatus.EXECUTED && current.txHash?.toLowerCase() === txHash) {
+        if (
+          current?.status === CopyTradeStatus.EXECUTED &&
+          (current.txHash?.toLowerCase() === txHash || current.outerTxHash?.toLowerCase() === txHash)
+        ) {
           return current;
         }
       }
@@ -475,7 +508,10 @@ export async function confirmCopyTrade(
       });
       if (!failed) {
         const current = await prisma.copyTrade.findUnique({ where: { id: copyTradeId } });
-        if (current?.status === CopyTradeStatus.EXECUTED && current.txHash?.toLowerCase() === txHash) {
+        if (
+          current?.status === CopyTradeStatus.EXECUTED &&
+          (current.txHash?.toLowerCase() === txHash || current.outerTxHash?.toLowerCase() === txHash)
+        ) {
           return current;
         }
       }
@@ -526,16 +562,36 @@ export async function reconcileFromTradeEvent(
   if (p.is_buy !== true) return 'ignored';
 
   const txHash = event.txHash.toLowerCase();
+  let hashes = { innerHash: txHash, outerHash: txHash };
+  try {
+    const response = await getTransactionReader().getTransaction(txHash);
+    if (response.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+      hashes = transactionHashes(response, config.STELLAR_NETWORK_PASSPHRASE);
+    }
+  } catch (err) {
+    logger.warn({ err, txHash }, 'Could not resolve copy-trade inner hash from indexed event');
+  }
+  const txHashes = [...new Set([hashes.innerHash, hashes.outerHash])];
   let copyTrade = await prisma.copyTrade.findFirst({
     where: {
-      txHash,
+      OR: [
+        { txHash: { in: txHashes } },
+        { outerTxHash: { in: txHashes } },
+      ],
       status: { in: [CopyTradeStatus.PENDING, CopyTradeStatus.CONFIRMING, CopyTradeStatus.EXPIRED] },
     },
     include: { market: { select: { onChainMarketId: true } } },
   });
 
   if (!copyTrade) {
-    const alreadyConsumed = await prisma.copyTrade.findFirst({ where: { txHash } });
+    const alreadyConsumed = await prisma.copyTrade.findFirst({
+      where: {
+        OR: [
+          { txHash: { in: txHashes } },
+          { outerTxHash: { in: txHashes } },
+        ],
+      },
+    });
     if (alreadyConsumed) return 'ignored';
 
     const trader = normalizeAddress(p.trader);
@@ -606,7 +662,7 @@ export async function reconcileFromTradeEvent(
   }
   const outcome: 'Yes' | 'No' = copyTrade.direction === 'YES' ? 'Yes' : 'No';
   const expected: ExpectedCopyTrade = {
-    txHash,
+    txHash: hashes.outerHash,
     trader: copyTrade.followerWallet,
     onChainMarketId: copyTrade.market.onChainMarketId,
     outcome,
@@ -617,7 +673,7 @@ export async function reconcileFromTradeEvent(
     eventVerified = verifyCopyTradeEvidence(
       expected,
       {
-        txHash,
+        txHash: hashes.outerHash,
         ledger: event.ledger,
         eventId: event.id,
         events: [{
@@ -651,10 +707,10 @@ export async function reconcileFromTradeEvent(
       );
       return 'ignored';
     }
-    const failed = await transitionCopyTrade(prisma, copyTrade, txHash, {
+    const failed = await transitionCopyTrade(prisma, copyTrade, copyTrade.txHash ?? hashes.innerHash, {
       status: CopyTradeStatus.FAILED,
       failureCode: err.code,
-    }, { allowedStatuses: [copyTrade.status] });
+    }, { allowedStatuses: [copyTrade.status], outerTxHash: hashes.outerHash });
     if (failed) {
       logger.warn({ copyTradeId: copyTrade.id, txHash, failureCode: err.code }, 'Indexed transaction failed copy-trade verification');
       return 'failed';
@@ -666,7 +722,7 @@ export async function reconcileFromTradeEvent(
     copyTrade.status === CopyTradeStatus.EXPIRED ||
     (copyTrade.expiresAt !== null &&
       new Date(event.ledgerClosedAt).getTime() > copyTrade.expiresAt.getTime());
-  const confirmed = await transitionCopyTrade(prisma, copyTrade, txHash, {
+  const confirmed = await transitionCopyTrade(prisma, copyTrade, verified.txHash, {
     status: CopyTradeStatus.EXECUTED,
     collateralRaw: verified.collateral.toString(),
     sharesRaw: verified.shares.toString(),
@@ -679,6 +735,7 @@ export async function reconcileFromTradeEvent(
     failureCode: null,
   }, {
     allowedStatuses: [copyTrade.status],
+    outerTxHash: verified.outerTxHash,
     ...(isLateEvidence
       ? {
           audit: {

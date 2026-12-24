@@ -156,7 +156,6 @@ export async function initiateCopyTrade(req: Request, res: Response): Promise<vo
       collateralInRaw: amountRaw,
       userWallet:      req.user.walletAddress,
       userWalletMuxed,
-      traceReference:  trace.ipfsCid,
     },
     instructions: 'Quote, then sign market_core.buy with min_shares_out from the quote. ' +
                   'Then call PATCH /trade/copy/:id/confirm with the transaction hash.',
@@ -273,9 +272,9 @@ export async function confirmCopyTrade(req: Request, res: Response): Promise<voi
 const copyTradeSelect = {
   id: true, traceId: true, marketId: true, direction: true, amountRaw: true,
   status: true, pnl: true, collateralRaw: true, sharesRaw: true, feeRaw: true,
-  txHash: true, ledger: true, chainEventId: true, confirmedAt: true,
+  txHash: true, outerTxHash: true, ledger: true, chainEventId: true, confirmedAt: true,
   failureCode: true, verificationAttempts: true, expiresAt: true, createdAt: true,
-  trace: { select: { id: true, decisionType: true, edge: true, ipfsCid: true } },
+  trace: { select: { id: true, decisionType: true, edge: true } },
   market: { select: { id: true, question: true, onChainMarketId: true } },
 } as const;
 

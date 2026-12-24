@@ -36,13 +36,14 @@ Every Stellar transaction consumes one sequence number of its source account. Se
 
 `services/stellar/sequence.ts` serialises live writes per source account:
 
-- `withSourceAccount(account, fn)` takes a **fair** lock: waiters take a monotonic ticket from `lock:src:<net>:<account>:fence` and only the head of the `<lock>:queue` sorted set may take the lock, so one busy cron cannot starve an admin call. The lock itself is a single `SET NX PX` (`SEQ_LOCK_TTL_MS`, renewed by a heartbeat every `SEQ_LOCK_HEARTBEAT_MS`), released by a compare-and-delete Lua script, so a crashed holder cannot block the queue for longer than its TTL. A waiter that exceeds `SEQ_LOCK_WAIT_MS` fails with a retryable `SEQUENCE_LOCK_TIMEOUT` instead of hanging.
-- The **fencing token** (the ticket) is written next to the cached sequence (`seq:<net>:<account>`, `seq:<net>:<account>:fence`) by an atomic Lua script that refuses to move the sequence backwards, so a holder that lost its lock can never corrupt the counter. Before `sendTransaction`, the caller calls `ctx.assertHeld()`; a stale holder aborts without submitting.
-- The cached sequence is initialised from `rpc.getAccount` at startup and after a `txBadSeq` rejection, and advanced by exactly one only when the network **accepted** the envelope. A rejected submission never advances it. A timed-out submission re-syncs before the next build.
+- `withSourceAccount(account, fn)` takes a **fair** lock: waiters take a monotonic ticket from `lock:src:<net>:<account>:fence` and only the head of the `<lock>:queue` sorted set may take the lock, so one busy cron cannot starve an admin call. The lock itself is a single `SET NX PX` (`SEQ_LOCK_TTL_MS`, renewed by a heartbeat every `SEQ_LOCK_HEARTBEAT_MS`), released by a compare-and-delete Lua script, so a crashed holder cannot block the queue for longer than its TTL. Renewals are capped at `SEQ_LOCK_MAX_HOLD_MS` (and `ctx.signal` aborts both on the hold cap and on `opts.signal`): once the cap is reached, the heartbeat stops renewing and lets the key expire naturally over the remaining TTL rather than releasing early, giving any in-flight `sendTransaction` a grace window before another writer reuses the cached sequence. Every `rpc.Server` (`createRpcServer`) also sets `httpClient.defaults.timeout = STELLAR_RPC_TRANSPORT_TIMEOUT_MS` and `baseOptions` passes `server: rpcServer`, so hung TCP connections fail instead of stalling indefinitely. A waiter that exceeds `SEQ_LOCK_WAIT_MS` fails with a retryable `SEQUENCE_LOCK_TIMEOUT` instead of hanging.
+- The **fencing token** (the ticket) is written next to the cached sequence (`seq:<net>:<account>`, `seq:<net>:<account>:fence`) by atomic Lua scripts (`ADVANCE_SEQUENCE_SCRIPT`, `RESYNC_SEQUENCE_SCRIPT`) that verify both lock ownership (`KEYS[3]`) and fencing token monotonicity, so a holder that lost its lock can never corrupt the counter. Before `sendTransaction`, the caller calls `ctx.assertHeld()`; a stale holder aborts without submitting.
+- The cached sequence is initialised non-destructively with `SET NX` (`initSequenceIfAbsent`) at startup and on first use, and advanced by exactly one only when the network **accepted** the envelope. On `SequenceLockLost`, the caller never resyncs. On a send timeout or `UNKNOWN_OUTCOME`, the caller reserves `allocated + 1` (`ctx.reserveAllocated()`) because the envelope may still land. On `BAD_SEQUENCE`, `ctx.resync('bad-sequence')` uses `mode: 'raise'` first; it only lowers the cache (`mode: 'lower'`) when `proveNoPendingAbove` proves every in-flight outbox envelope above `rpcSeq` has a `maxTime` strictly behind the latest ledger close time—otherwise it raises an ops alert and throws `SEQUENCE_DIVERGED`. All script sequence comparisons use decimal string length + lexical order so int64 sequences (> 2^53) never lose precision.
 - Dry-run takes no lock and never touches the sequence cache. Simulation does not consume a sequence. Redis being unavailable makes a live write fail closed (`SEQUENCE_LOCK_UNAVAILABLE`), never submit unlocked.
+- Each live agent-account write also holds the `agent` row in the shared `agent_leases` table while building and submitting. This is the same lease name used by the contracts `agentd`; a holder from either runtime prevents the other from signing until the lease expires or is released. Backend writes acquire and release the lease individually so API and worker roles can coexist; missing or unavailable lease storage fails closed.
 - The binding clients build through `rpc.getAccount` themselves, so the allocated sequence cannot be handed to them directly. After simulation, `rebuildWithSequence` rewrites the built transaction with `TransactionBuilder.cloneFrom` (replacing the source account and re-applying the Soroban data), which is a clean seam that does not edit `src/generated`. Auth entries are unaffected because the agent uses source-account credentials.
 
-The lock covers one attempt, from sequence allocation until `sendTransaction` returns; confirmation polling happens after release, which is safe because the sequence is already reserved.
+The source-account lock covers one attempt, from sequence allocation until `sendTransaction` returns; confirmation polling happens after release, which is safe because the sequence is already reserved. A separate in-flight write counter remains active until the outbox completion path finishes, allowing shutdown to settle submitted writes before closing database and Redis connections.
 
 ### Write failure classification and retry (#40)
 
@@ -57,6 +58,15 @@ A live write failure is classified from the actual Stellar result codes (`servic
 Backoff is jittered exponential, `min(CHAIN_RETRY_MAX_MS, CHAIN_RETRY_BASE_MS × 2^attempt) × U(0.5, 1)`, capped by `CHAIN_RETRY_MAX_ATTEMPTS` attempts and `CHAIN_RETRY_DEADLINE_MS` total. Trade execution re-quotes `min_shares_out` on each rebuild so a retry never reuses a bound a moved price has invalidated, and it marks a `PENDING` trade `FAILED` only for a permanent classification — transient or ambiguous failures stay retryable. The market-maker's on-chain creation likewise leaves a market `PENDING` rather than failed.
 
 ### Transactional outbox (#35)
+
+When recovery resubmits a persisted `SIGNED` envelope and RPC returns `ERROR`,
+the worker decodes the transaction result and applies `decideResubmitRejection`
+before changing the row. `txInsufficientFee` requests a fee bump while ledger
+close time is before `maxTime`; `txBadSeq` fails only when RPC proves the
+sequence was consumed and the submission ledger is still retained. Other or
+inconclusive rejections remain parked with the decoded code in `error` for
+operator review. `txTooEarly` is parked and is never treated as expired.
+Recovery statistics expose `rejected`, `parked`, and `bumpRequested` counts.
 
 A live chain write is not atomic with anything the backend does around it: the process can die between signing and sending, or after the network accepted the envelope, and the caller would then record the wrong outcome (a market stuck `PENDING` after the treasury spent the seed, a `FAILED` trade whose shares the treasury holds). Every live write therefore persists a `chain_transactions` row and moves it through an explicit state machine with compare-and-set transitions:
 
@@ -73,7 +83,7 @@ BUILT ──→ SIGNED ──→ SUBMITTED ──→ PENDING ──→ SUCCESS
 - `PENDING`: the inline wait (`OUTBOX_INLINE_WAIT_MS`) expired; the write returned a `CHAIN_PENDING` error carrying the outbox id and hash, the caller recorded an intermediate state (the Trade stays `PENDING`, never `FAILED`), and the recovery worker owns resolution.
 - Terminal states record `landedHash`, `ledger` and the decoded `returnValue`.
 
-The recovery worker (`startOutboxWorker`) runs one pass at boot — before the indexer and crons issue new writes — then every `OUTBOX_POLL_MS`, under a best-effort Redis lock (`outbox:recover`) so one instance recovers at a time (transitions are compare-and-set, so a second recoverer cannot double-apply either way). A pass resolves every non-terminal row by polling `getTransaction` over all known hashes: landed rows transition and run their completion handler; `NOT_FOUND` past `maxTime` becomes `EXPIRED`; a `SIGNED` row older than 30 s (crash between sign and send) is resubmitted **byte-for-byte** from the stored envelope — safe because the hash and sequence are fixed, so at most one copy can execute; a `BUILT` row older than the grace was never signed and fails. Terminal rows whose handler never ran (crash in between) are swept too. The indexer short-circuits all of this: a stored event whose `txHash` matches a non-terminal row triggers recovery immediately.
+The recovery worker (`startOutboxWorker`) runs one pass at boot — before the indexer and crons issue new writes — then every `OUTBOX_POLL_MS`, under a fenced Postgres lease (`worker_leases` row `outbox:recover`, TTL `OUTBOX_RECOVERY_LEASE_TTL_MS`) in `src/lib/pg-lease.ts`. The lease uses database time (`now()`) and a monotonically increasing `BIGINT` `fencing_token` that increments on every takeover, and fails closed: if the lease is held elsewhere or Postgres is unavailable, the pass is skipped rather than proceeding unlocked. During a pass, the lease is renewed every third of its TTL (aborting the pass if lost), every state-changing write (`fencedOutboxStore` and `completeOutboxRow`) verifies the token via `SELECT ... FOR SHARE` (`assertLeaseHeld`, throwing `LeaseLostError` on mismatch), per-row leases (`withRowLease`) coordinate with the admin console via `chain_transactions.lease_holder` / `lease_expires_at`, and the shutdown hook awaits atomic lease release. A pass resolves every non-terminal row by polling `getTransaction` over all known hashes: landed rows transition and run their completion handler; `NOT_FOUND` past `maxTime` becomes `EXPIRED`; a `SIGNED` row older than 30 s (crash between sign and send) is resubmitted **byte-for-byte** from the stored envelope — safe because the hash and sequence are fixed, so at most one copy can execute; a `BUILT` row older than the grace was never signed and fails. Terminal rows whose handler never ran (crash in between) are swept too. The indexer short-circuits all of this: a stored event whose `txHash` matches a non-terminal row triggers recovery immediately.
 
 Completion handlers, registered per `kind` in the owning service, are the **single writers** of write success state and must be idempotent: `market.create` links the landed market id (`linkLandedMarket`, never overwriting a different existing link), `trade.buy` marks the Trade `EXECUTED` and creates the Position (guarded on `PENDING`; `Position.tradeId` is unique), `trade.sell` applies the exit only while it is still `SUBMITTED`, and `trace.publish` links `onChainTraceId` when still null. The inline path runs the `SUCCESS` handler before `write()` resolves, so callers read their success state back instead of writing it; failures thrown to a live caller are marked handled (the caller's error path — e.g. #40 classification or the #42 expiry rebuild — stands in for the handler), so worker-driven failure handlers only fire for rows no caller was around to see. Attempt retries under #40 build a fresh envelope and a fresh row; the superseded row is terminal `FAILED`, so recovery can never resubmit an envelope the retry replaced.
 
@@ -100,7 +110,14 @@ Stellar Soroban fees follow a two-part model:
 
 Overrides can be provided at boot via `FEE_POLICY_JSON`.
 
-Rolling fee spend budgets are disabled by default. Set `FEE_SPEND_ENFORCE=true` and configure `FEE_SPEND_BUDGETS_JSON` as an operation-class map of windows, for example `{"trade":[{"windowSeconds":3600,"budget":"25000000"}]}`. Reservations are held in the PostgreSQL fee-spend ledger while a transaction is in flight, settled with the charged fee, and released on failure or expiry. Advisory locks serialize reservations across API and worker instances; a budget trip pauses the affected agent with source `fee_budget`.
+Rolling fee spend budgets are disabled by default. Set `FEE_SPEND_ENFORCE=true` and configure `FEE_SPEND_BUDGETS_JSON` as an operation-class map of windows, for example `{"trade":[{"windowSeconds":3600,"budget":"25000000"}]}`. Reservations are held in the PostgreSQL fee-spend ledger while a transaction is in flight, settled at `TransactionResult.feeCharged` whenever the transaction lands (both `SUCCESS` and on-chain `FAILED`), and released only when nothing landed (`send ERROR` or `EXPIRED`). `recordFeeReceipt` persists `chain_fees` receipts for every landed outcome (upgrading `ESTIMATE` when `resultXdr` arrives), and `FEE_FAILED_SPEND_HIGH` alerts when failed-transaction spend exceeds `FEE_FAILED_SPEND_ALERT_RATIO` (default `0.5`) of the op-class budget. Advisory locks serialize reservations across API and worker instances; a budget trip pauses the affected agent with source `fee_budget`.
+
+| Outcome | Landed | Fee charged | Spend |
+| --- | --- | --- | --- |
+| `SUCCESS` | yes | `feeCharged` | settle |
+| `FAILED` (in ledger) | yes | `feeCharged` | settle |
+| `send ERROR` | no | `0` | release |
+| `EXPIRED` | no | `0` | release |
 
 **Budget Enforcement and Calibration**:
 Before any live transaction is signed, `minResourceFee` is checked against the class budget. If it exceeds the budget, execution halts immediately with `FEE_BUDGET_EXCEEDED` (carrying simulation details and no secrets). In dry-run mode, the breach is logged as a warning and simulation continues.
@@ -357,6 +374,24 @@ recencyDecay   = 0.5 ^ (ageHours / 12)
 A trace is canonicalised once (sorted keys, same rules as `agents/core/trace.ts`), pinned byte for byte with Pinata's `pinFileToIPFS`, and `trace_hash` is the sha256 of those bytes. It is published to reasoning-registry once its market is on-chain. `POST /traces/verify` re-fetches the bytes by the on-chain CID and compares them with the on-chain hash, like `x402/trace-verification.ts`.
 
 Publication is durable (#131). Each trace that should be on-chain gets a `trace_publications` row holding the exact document, worked by `src/jobs/trace-publication.worker.ts` every `TRACE_PUBLISH_CRON` (default 30 s):
+
+With `TRACE_CONFIDENTIAL=true`, private traces are sealed before pinning using
+the `oracledesk.trace.enc` v1 envelope in `docs/trace-format.md`. The registry
+hash commits to the envelope bytes; the plaintext SHA-256 and wrapped data key
+are stored separately. Public traces stay plaintext. `TRACE_KEKS` is a JSON
+object of key id to base64 encoded 32-byte KEK, and `TRACE_KEK_ACTIVE` selects
+the wrapping key. Keep old KEKs available until all trace keys are rewrapped
+with `scripts/rewrap-trace-keys.ts`. Free previews, trace lists, copy-trade
+responses, and public socket events never expose a CID or hash that could be
+used to retrieve a private payload. Clients with an active entitlement fetch
+the CID from the entitled trace response and obtain the data key from the
+authenticated key endpoint; x402 key release uses the same wrapped-key record.
+
+For identity safety, the indexer only links `TracePublished` events signed by
+the current agent addresses or `AGENT_PREVIOUS_PUBLIC_KEYS`. A foreign agent
+copying one of our hashes is recorded in `foreign_trace_copies`; it cannot
+verify or confirm our trace. Historical repair is run with
+`npm run repair:foreign-trace-links -- --dry-run` before execution.
 
 | Status | Meaning |
 |---|---|
@@ -695,6 +730,8 @@ The treasury contract enforces `max_trade` per call, cumulative `max_market` per
 ### Sizing on the FPMM curve (#225)
 
 The closed-form Kelly assumed any amount fills at the mid. The trader now sizes with `sizeAgainstPool` (`services/impact-kelly.ts`): for candidate collateral `c` it computes the exact shares out with `calcBuy` against fresh reserves and the market's own `fee_bps`, and maximises `p·ln(W − c + s(c)) + (1 − p)·ln(W − c)` (integer golden-section, then a 0.1 USDC scan) under the conservative probability. The order is half the optimum, bounded by the treasury caps above and the 2.5% single-position cap; a correlation cut re-runs the sizer under the smaller bound. `binding` gains `IMPACT` (the curve's optimum, below every cap). Reserves come from `TraderEnv.pool()`: the newest indexed `Trade` (valid up to the indexer cursor) or `get_market` tagged with its simulation ledger; reserves lagging the RPC by more than `TRADER_POOL_MAX_AGE_LEDGERS` (120) skip the market with `POOL_STALE`. `sizing.impact` records mid, average and post-trade price, impact, fee and expected shares (see `docs/trace-format.md`). At execution, a re-quote whose average price has reached the conservative probability cancels the trade (`edge consumed by price movement`). The backtester serves its simulated pools through the same `pool()` and fills exactly `amountRaw`; `--sizing mid` replays the closed-form rule for comparison.
+
+Step 4 market scans (`runMarketAnalyses` in `src/agents/trader-scheduler.ts`) start each market's `TRADER_MARKET_DEADLINE_MS` budget when its analysis begins, bounded by a whole-scan `TRADER_SCAN_BUDGET_MS` deadline using `env.clock`. Non-`DONE` outcomes record distinct `AgentDecisionReason` codes linked to `marketId`: `MARKET_NOT_STARTED` (scan budget exhausted before start, plus a cycle summary row when > 0), `MARKET_DEADLINE_EXCEEDED` (per-market timer fired), `MARKET_ANALYSIS_ABORTED` (cycle signal aborted), and `MARKET_ANALYSIS_FAILED` (uncaught exception); `PRICE_SOURCE_DOWN` is reserved for the consecutive stale-price breaker.
 
 ## Seed policy (#82)
 
@@ -1267,12 +1304,13 @@ attempt is `acquire()` → call → `record()`:
   admitted (`probeHolder`), and if that slot is held by a non-`dispute` class, a `dispute` call
   may take a second probe slot (`probeHolder2`) so routine probing never blocks a time-critical
   dispute review (#327).
-- **LLM budget classes (#327)**: Each `CallContext` maps to one of six `PurposeClass`es via
+- **LLM budget classes (#327)**: Each `CallContext` maps to one of seven `PurposeClass`es via
   `PURPOSE_CLASS` (`dispute_review → dispute`, `admin_* / eval → admin`, `market_generation → generation`,
-  `forecast → forecast`, `trace_hedge → hedge`, unknown → `other`). Each class has `{ guaranteePct, capPct, canBorrow, bucketReserve }`,
+  `forecast / trader_forecast → forecast`, `trace_hedge / trader_trace_hedge → hedge`, `canary → canary`, unknown → `other`). Admin-initiated forecasts and trace hedges use the `admin` class. Each class has `{ guaranteePct, capPct, canBorrow, bucketReserve }`,
   configurable via `LLM_CLASS_POLICY` (defaults: `dispute {15, 40, true, 2}`, `admin {10, 100, true, 1}`,
-  `generation {20, 50, true, 0}`, `forecast {20, 50, true, 0}`, `hedge {5, 20, true, 0}`, `other {0, 10, false, 0}`;
+  `generation {20, 50, true, 0}`, `forecast {20, 50, true, 0}`, `hedge {5, 20, true, 0}`, `canary {0, 10, false, 0}`, `other {0, 10, false, 0}`;
   `LLM_ADMIN_RESERVE_PCT` is deprecated and maps onto `admin.guaranteePct`).
+  Canary probes use the normal lease, rate-limit and breaker path, with a non-borrowing daily class cap and a per-pass cost reservation.
   For daily budget `B` (`LLM_DAILY_TOKEN_BUDGET` and `LLM_DAILY_COST_BUDGET_MICROS`), class usage
   `u_c = used_c + reserved_c`, total `U`, guarantee `g_c = floor(B · guaranteePct_c / 100)`,
   cap `cap_c = floor(B · capPct_c / 100)`, and `heldBack = Σ_{d≠c} max(0, g_d − u_d)`:
@@ -1348,7 +1386,7 @@ External dependencies (Stellar RPC, Pinata IPFS, Gemini LLM, GDELT, and FRED) ar
 - **Bulkheads**: Per-dependency concurrency and queue capacity limits via `Bulkhead` in `src/lib/resilience.ts` to prevent pool exhaustion and cascading failures.
 - **Timeouts & Deadlines**: Explicit per-call timeouts (`withTimeout`) and end-to-end deadlines for multi-step agent cycles (`market-maker`, `trader`).
 - **Signal propagation**: Express request aborts (`req.signal`) propagate down to external network calls.
-- **Graceful shutdown**: `src/lib/shutdown.ts` coordinates teardown across HTTP, database, Redis, and background cron loops.
+- **Graceful shutdown**: `src/lib/shutdown.ts` coordinates teardown across HTTP, database, Redis, and background cron loops. The deadline is derived from the HTTP drain window plus a fixed 19-second shutdown allowance; worker and indexer roles skip the drain. The coordinator stops producers, waits for in-flight chain writes to hand off or settle, then closes transports within the remaining budget.
 
 ## Reasoning Trace Auditing
 
@@ -1490,3 +1528,20 @@ transaction-level events are never treated as contract events. When both meta an
 field are present they must match exactly; disagreement fails closed with
 `CHAIN_READ_INCONSISTENT`, while an unknown future meta arm fails with
 `CHAIN_META_UNSUPPORTED`.
+
+### Trader trace execution state (#448)
+
+`reasoning_traces.executionState` is `NOT_APPLICABLE` (market-maker traces), `AWAITING_EXECUTION` (a trader trace written before its order), `EXECUTED` or `RETRACTED`. `markTraceExecuted` and `retractTrace` in `trace-execution.service.ts` are compare-and-set on `AWAITING_EXECUTION`, so repeats are no-ops. Retract only on a definitive non-execution (rejected, cancelled, dry-run, permanent failure); a pending chain submission must leave the trace awaiting. `RETRACTED` traces are excluded from `GET /traces`, calibration and source-weight fitting. Rolling back: the columns are additive; drop the three filters to restore the old behaviour.
+
+### External runtime fills (#392)
+
+External runtimes (such as `agentd` in `OracleDesk-SmartContract`) can trade the shared treasury contract directly via `treasury.agent_buy` / `agent_sell`, emitting `marketCore/Trade` (with `trader = CONTRACTS.treasury`) and `treasury/TradeAuthorized` events without going through the backend outbox.
+
+At the end of `backfillEvents`, `attributeTreasuryTrades` (`src/services/external-fills.service.ts`, gated by `EXTERNAL_FILL_ATTRIBUTION_ENABLED` and `EXTERNAL_FILL_GRACE_LEDGERS`, default `12`) classifies treasury `Trade` events behind the grace window:
+- **BACKEND**: `txHash` matches any `chain_transactions` row (`hash`, `landedHash`, or `feeBumpHashes`) or a legacy `BACKEND` `Trade` row.
+- **ORPHAN_MARKET**: no matching `Market` row exists yet; retried on subsequent passes until the market is synced.
+- **EXTERNAL**: booked idempotently under `pg_advisory_xact_lock('treasury-side:<marketId>:<outcome>')` and `external_treasury_fills.chainEventId`:
+  - Buys create `Trade` and `Position` rows with `origin = 'EXTERNAL_RUNTIME'`, `sharesRaw`, `costBasisRaw = collateral - fee`, and `feesPaidRaw = fee`.
+  - Sells reduce `OPEN` `EXTERNAL_RUNTIME` positions on that side oldest first, recording `overflowSharesRaw` and logging `EXTERNAL_SELL_EXCEEDS_EXTERNAL_HOLDINGS` without ever touching `BACKEND` positions.
+
+Portfolio totals (`getPortfolioSummary`) and trader exposure/drawdown checks include both origins (with `externalDeployedCapital` and `externalOpenPositions` broken out separately), `exitPosition` refuses `EXTERNAL_RUNTIME` positions with `POSITION_EXTERNAL`, and the money audit ignores `EXTERNAL_RUNTIME` trades in outbox invariants while checking every traded side in `SHARES_MISMATCH` (or `SHARES_UNATTRIBUTED` when an `ORPHAN_MARKET` fill is present).

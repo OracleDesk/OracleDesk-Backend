@@ -150,7 +150,7 @@ Chain-write probes (#220): `outbox`, `signers` and `channels` are also listed. E
 
 `GET /health` → `{ status: "healthy", uptime: number }`. Deprecated: it sends `Deprecation: true` and `Link: </readyz>; rel="successor-version"`.
 
-`GET /api/v1/admin/status` (admin JWT) → probe details with latencies, indexer cursor vs RPC latest ledger and lag, last success/failure per cron job (in memory, reset on restart), chain execution mode, agent public key, LLM provider configuration and Gemini breaker state, per-dependency and per-class RPC/outbound bulkhead metrics (`bulkheads`), and process info.
+`GET /api/v1/admin/status` (admin JWT) → probe details with latencies, indexer cursor vs RPC latest ledger and lag, last success/failure per cron job (in memory, reset on restart), chain execution mode, agent public key, LLM provider configuration and Gemini breaker state, daily LLM token/cost usage by purpose class (including the isolated `canary` class), per-dependency and per-class RPC/outbound bulkhead metrics (`bulkheads`), and process info.
 
 When an outbound dependency bulkhead rejects or sheds a request, the API returns `503 UPSTREAM_SATURATED` with a `Retry-After` header (seconds) and `error.details`: `{ dependency, class, retryAfter }`.
 
@@ -1172,6 +1172,9 @@ The backend verifies the transaction on-chain via Stellar RPC:
 - Asserts that executed `collateral` does not exceed `amountRaw`.
 - Checks the transaction envelope (direct `marketCore.buy` call or smart wallet routing).
 - Re-use of a `txHash` across multiple copy trades is forbidden and returns `409 COPY_TRADE_TX_ALREADY_USED`.
+- For fee-bumped transactions, `txHash` in copy-trade records is the follower-signed
+  inner hash and `outerTxHash` is the network-reported envelope hash. Either hash
+  can be used to match the indexed trade event.
 
 If the transaction has not yet been indexed or seen by Stellar RPC, the endpoint returns:
 `202 Accepted` with `{ "status": "CONFIRMING", "retryAfterSeconds": 5 }`.
@@ -1815,6 +1818,10 @@ Body: `{ "operation": { ... }, "force"?: boolean }`, where `operation` is one of
 - `{ "kind": "treasury.deposit", "from": "G…", "amountRaw": "100000000" }`
 - `{ "kind": "treasury.collect_market_fees", "onChainMarketId": "7" }`
 - `{ "kind": "market_core.set_paused", "paused": false }`
+- `{ "kind": "treasury.set_max_mark_age", "ledgers": 120 }`, then `treasury.execute_max_mark_age` (permissionless after the delay) or `treasury.cancel_max_mark_age`
+- `{ "kind": "treasury.set_yield_venue", "pool": "C…", "maxAllocationRaw": "500000000000" }`
+- `{ "kind": "treasury.allocate_to_yield", "amountRaw": "100000000" }` (needs at least `TREASURY_WITHDRAW_MIN_SIGNERS` signatures, like `treasury.withdraw`)
+- `{ "kind": "treasury.recall_from_yield", "amountRaw": "100000000" }`
 
 Returns `{ id, xdr, networkPassphrase, hash, expiresAt, requiredSigners,
 thresholds, checks, humanSummary, status }`. Pre-flight failures return
@@ -1980,18 +1987,45 @@ Once per daily pass, when it has less than an hour left.
 When a copy trade becomes `EXECUTED`, whether the user confirmed it or the
 indexer or sweep matched the on-chain `Trade` event first. `verified` is true
 when the buy was matched to that event (every path that sets `EXECUTED` does
-this today).
+this today). For fee-bumped transactions, `txHash` is the follower-signed
+inner hash and `outerTxHash` is the network-reported envelope hash.
 
 ```json
-{ "copyTradeId": "uuid", "txHash": "64-hex", "status": "EXECUTED", "verified": true }
+{
+  "copyTradeId": "uuid",
+  "txHash": "64-hex",
+  "outerTxHash": "64-hex",
+  "status": "EXECUTED",
+  "verified": true
+}
 ```
 
 #### `POSITION_EXITED`
 When an exit reasoning trace is confirmed on-chain. Sent to users whose
-confirmed copy trade references the position's entry trace.
+executed copy trade references the position's entry trace. The private payload
+includes an unsigned `transactionPayload` for a `market_core.sell` using the
+follower's copied shares and a fresh indicative quote; the follower must review
+and sign it in their own wallet.
 
 ```json
-{ "exitTraceId": "uuid", "positionId": "uuid", "marketId": "uuid", "reason": "STOP_LOSS" }
+{
+  "exitTraceId": "uuid",
+  "positionId": "uuid",
+  "marketId": "uuid",
+  "reason": "STOP_LOSS",
+  "copyTradeId": "uuid",
+  "transactionPayload": {
+    "contractId": "C… (market-core)",
+    "method": "sell",
+    "onChainMarketId": "0",
+    "outcome": "Yes",
+    "sharesToSellRaw": "1000000",
+    "collateralOutRaw": "900000",
+    "maxSharesInRaw": "1010000",
+    "userWallet": "G…"
+  },
+  "instructions": "Review and sign market_core.sell in the follower wallet. This quote may change before submission."
+}
 ```
 
 #### `PREMIUM_DEVICE_EVICTED`

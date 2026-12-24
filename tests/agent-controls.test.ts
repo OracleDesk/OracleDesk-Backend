@@ -157,7 +157,15 @@ test('a chain write re-checks after simulation and aborts if paused in between',
   (config as any).CHAIN_EXECUTION_MODE = 'live';
   (config as any).AGENT_SECRET_KEY = agent.secret();
   const net = fakeRpc(100n);
-  setSequenceDepsForTest({ redis: new FakeRedis() as any, rpc: net.rpc });
+  setSequenceDepsForTest({
+    redis: new FakeRedis() as any,
+    rpc: net.rpc,
+    acquireAgentLease: async () => ({
+      assertHeld: () => undefined,
+      renew: async () => undefined,
+      release: async () => undefined,
+    }),
+  });
   // #35: a live write persists an outbox row around build/sign/send.
   const { prisma } = await import('../src/lib/prisma');
   const outboxRows = new Map<string, any>();

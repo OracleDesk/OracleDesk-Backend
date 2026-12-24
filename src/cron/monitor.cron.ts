@@ -34,7 +34,7 @@ export function startMonitorCron(): void {
   scheduleJob('trader', async ({ signal }) => {
     const res = await runTraderCycle({ signal });
     return { outcome: res.outcome };
-  });
+  }, { clusterLock: true });
 
   // Calibration snapshots (#68) — daily at 03:10. The computation takes a
   // Postgres advisory lock, so with several instances only one does the work.

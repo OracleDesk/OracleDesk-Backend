@@ -17,6 +17,7 @@ export type FailureClass =
   | 'BAD_SEQUENCE'
   | 'INSUFFICIENT_FEE'
   | 'EXPIRED'
+  | 'TOO_EARLY'
   | 'RESOURCE_OR_STATE'
   | 'CONTRACT_ERROR'
   | 'AUTH'
@@ -53,6 +54,7 @@ export const RETRY_POLICY: Record<FailureClass, RetryAction> = {
   BAD_SEQUENCE: 'resync-rebuild',
   INSUFFICIENT_FEE: 'rebuild',
   EXPIRED: 'rebuild',
+  TOO_EARLY: 'resend',
   RESOURCE_OR_STATE: 'rebuild',
   CONTRACT_ERROR: 'never',
   AUTH: 'never',
@@ -69,7 +71,7 @@ const TX_CODE_CLASS: Record<string, FailureClass> = {
   txBadSeq: 'BAD_SEQUENCE',
   txInsufficientFee: 'INSUFFICIENT_FEE',
   txTooLate: 'EXPIRED',
-  txTooEarly: 'EXPIRED',
+  txTooEarly: 'TOO_EARLY',
   txBadAuth: 'AUTH',
   txBadAuthExtra: 'AUTH',
   txInsufficientBalance: 'INSUFFICIENT_BALANCE',

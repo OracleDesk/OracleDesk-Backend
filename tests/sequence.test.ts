@@ -139,3 +139,113 @@ test('syncSequence reads the account sequence from RPC into Redis', async () => 
   assert.equal(await syncSequence(agent, { rpc: net.rpc, redis: redis as any }), 42n);
   assert.equal(await redis.get([...redis.store.keys()].find((k) => k.startsWith('seq:') && !k.endsWith(':fence'))!), '42');
 });
+
+test('withSourceAccount caps renewals at maxHoldMs, aborts ctx.signal and refuses ctx.renew() past cap (#409)', async () => {
+  const { withSourceAccount, SequenceLockLost } = await import('../src/services/stellar/sequence');
+  const { FakeRedis, fakeRpc } = await import('./helpers/fake-redis');
+  const redis = new FakeRedis();
+  let clock = 1_000;
+  let renewCalls = 0;
+  const origEval = redis.eval.bind(redis);
+  redis.eval = async (script: string, numKeys: number, ...rest: string[]) => {
+    if (script.includes('PEXPIRE')) renewCalls++;
+    return origEval(script, numKeys, ...rest);
+  };
+
+  await withSourceAccount(
+    'GACCOUNT_CAP',
+    async (ctx) => {
+      assert.equal(ctx.signal.aborted, false);
+      clock += 150;
+      await ctx.renew();
+      assert.equal(ctx.signal.aborted, true, 'ctx.signal aborted when cap reached');
+      assert.throws(() => ctx.assertHeld(), SequenceLockLost);
+      assert.equal(renewCalls, 0, 'ctx.renew() past cap does not extend the key');
+    },
+    {
+      maxHoldMs: 100,
+      deps: { redis: redis as never, rpc: fakeRpc(10n) as never, now: () => clock },
+    },
+  );
+});
+
+test('opts.signal abort propagates to ctx.signal immediately (#409)', async () => {
+  const { withSourceAccount } = await import('../src/services/stellar/sequence');
+  const { FakeRedis, fakeRpc } = await import('./helpers/fake-redis');
+  const redis = new FakeRedis();
+  const parent = new AbortController();
+
+  await withSourceAccount(
+    'GACCOUNT_ABORT',
+    async (ctx) => {
+      assert.equal(ctx.signal.aborted, false);
+      parent.abort(new Error('cycle cancelled'));
+      assert.equal(ctx.signal.aborted, true);
+    },
+    {
+      signal: parent.signal,
+      deps: { redis: redis as never, rpc: fakeRpc(5n) as never },
+    },
+  );
+});
+
+test('initSequenceIfAbsent does not overwrite an existing cached value (#406)', async () => {
+  const { initSequenceIfAbsent } = await import('../src/services/stellar/sequence');
+  const redis = new FakeRedis();
+  const net = fakeRpc(42n);
+  const agent = Keypair.random().publicKey();
+  assert.equal(await initSequenceIfAbsent(agent, { rpc: net.rpc, redis: redis as any }), 42n);
+  net.state.seq = 10n;
+  assert.equal(await initSequenceIfAbsent(agent, { rpc: net.rpc, redis: redis as any }), 42n);
+  const seqKey = [...redis.store.keys()].find((k) => k.startsWith('seq:') && !k.endsWith(':fence'))!;
+  assert.equal(await redis.get(seqKey), '42');
+});
+
+test('resyncSequence raise, lower, NOT_OWNER, STALE_FENCE, and 2^63 string comparison (#406)', async () => {
+  const { resyncSequence } = await import('../src/lib/redis');
+  const redis = new FakeRedis();
+  const k = { seq: 'seq:test:G1', fence: 'seq:test:G1:fence', lock: 'lock:src:test:G1' };
+
+  await redis.set(k.lock, 'tok-a');
+  await redis.set(k.seq, '100');
+  await redis.set(k.fence, '5');
+
+  // raise with higher RPC value writes it
+  assert.equal(
+    await resyncSequence(k, { token: 'tok-a', fence: 5, rpcSeq: 105n, mode: 'raise' }, redis as any),
+    'WRITTEN',
+  );
+  assert.equal(await redis.get(k.seq), '105');
+
+  // raise with lower RPC value keeps cache (including 105 vs 99 length difference)
+  assert.equal(
+    await resyncSequence(k, { token: 'tok-a', fence: 5, rpcSeq: 99n, mode: 'raise' }, redis as any),
+    'KEPT_HIGHER',
+  );
+  assert.equal(await redis.get(k.seq), '105');
+
+  // 2^63 boundary comparison (9223372036854775808 > 9223372036854775807)
+  const bigLow = (1n << 63n) - 1n;
+  const bigHigh = 1n << 63n;
+  await redis.set(k.seq, bigHigh.toString());
+  assert.equal(
+    await resyncSequence(k, { token: 'tok-a', fence: 5, rpcSeq: bigLow, mode: 'raise' }, redis as any),
+    'KEPT_HIGHER',
+  );
+  assert.equal(await redis.get(k.seq), bigHigh.toString());
+
+  // STALE_FENCE when stored writer fence is newer
+  await redis.set(k.fence, '7');
+  assert.equal(
+    await resyncSequence(k, { token: 'tok-a', fence: 6, rpcSeq: 200n, mode: 'raise' }, redis as any),
+    'STALE_FENCE',
+  );
+
+  // NOT_OWNER when lock token was replaced
+  await redis.set(k.lock, 'tok-b');
+  assert.equal(
+    await resyncSequence(k, { token: 'tok-a', fence: 8, rpcSeq: 200n, mode: 'raise' }, redis as any),
+    'NOT_OWNER',
+  );
+  assert.equal(await redis.get(k.seq), bigHigh.toString());
+});

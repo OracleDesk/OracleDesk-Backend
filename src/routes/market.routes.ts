@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import {
   listMarkets,
   getMarket,
@@ -16,9 +16,17 @@ import { idempotent } from '../middlewares/idempotency.middleware';
 import { cachePolicy, validator, noStore } from '../middlewares/cache.middleware';
 import { listMarketsSchema } from '../validators/market.validator';
 import { prisma } from '../lib/prisma';
+import { readIndexerState } from '../services/indexer/state';
 import { parseU64 } from '../lib/amounts';
 
 const router = Router();
+
+/** ETag part for the indexer state; the handler reuses the same snapshot. */
+async function indexerVersion(req: Request): Promise<string> {
+  const state = await readIndexerState();
+  req.res!.locals.indexerState = state;
+  return `${state.gapVersion}:${state.indexer?.stale ? 1 : 0}`;
+}
 
 const marketDetailPolicy = cachePolicy(async (req) => {
   const id = req.params.id;
@@ -52,7 +60,7 @@ const marketDetailValidator = validator(async (req) => {
   if (!market) return null;
   const traceUpdated = market.reasoningTraces[0]?.updatedAt?.toISOString() ?? '0';
   const counts = `${market._count.trades}:${market._count.positions}:${market._count.reasoningTraces}`;
-  return `market:${market.id}:${market.status}:${market.updatedAt.toISOString()}:${traceUpdated}:${counts}`;
+  return `market:${market.id}:${market.status}:${market.updatedAt.toISOString()}:${traceUpdated}:${counts}:${await indexerVersion(req)}`;
 });
 
 // Public — no auth needed
@@ -70,7 +78,7 @@ router.get(
     const maxUpdated = agg._max.updatedAt?.toISOString() ?? '0';
     const page = req.query.page ?? '1';
     const limit = req.query.limit ?? '20';
-    return `markets:${maxUpdated}:${count}:${page}:${limit}`;
+    return `markets:${maxUpdated}:${count}:${page}:${limit}:${await indexerVersion(req)}`;
   }),
   listMarkets,
 );
@@ -92,7 +100,7 @@ router.get(
 // Idempotency-Key required (#123): a retry replays the stored 202 and its
 // jobId instead of starting a second paid market-maker cycle.
 router.post('/generate', generateLimiter, requireAuth, requirePermission('markets.generate'), idempotent({ required: true }), triggerMarketGeneration);
-router.get('/generation-status/:jobId', requireAuth, noStore(), getMarketGenerationStatus);
+router.get('/generation-status/:jobId', requireAuth, requirePermission('markets.generate'), noStore(), getMarketGenerationStatus);
 
 router.get(
   '/:id/provenance',

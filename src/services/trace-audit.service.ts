@@ -10,6 +10,7 @@ import { sha256Hex } from '../utils/hash.util';
 import { fetchIpfsBytes } from './ipfs.service';
 import { AlertService } from './alerts.service';
 import { pauseAgent as defaultPauseAgent } from './agent-controls.service';
+import { isOurAgent } from './agent-identity.service';
 import {
   traceAttestationMessage,
   verifyTraceSignatureLocal,
@@ -835,11 +836,34 @@ export async function runTraceAudit(opts: TraceAuditOptions = {}): Promise<Trace
       isArchived,
     });
 
+    let foreignCopy = dbTrace
+      ? await prisma.foreignTraceCopy.findFirst({ where: { traceId: dbTrace.id, onChainTraceId } })
+      : null;
+    if (!foreignCopy && dbTrace && onChain && !isOurAgent(String(onChain.agent))) {
+      const chainHash = Buffer.isBuffer(onChain.trace_hash) ? onChain.trace_hash.toString('hex') : String(onChain.trace_hash);
+      if (chainHash.toLowerCase() === dbTrace.traceHash?.toLowerCase()) {
+        foreignCopy = await prisma.foreignTraceCopy.upsert({
+          where: { id: `audit-foreign-copy:${onChainTraceId}` },
+          create: {
+            id: `audit-foreign-copy:${onChainTraceId}`, traceId: dbTrace.id, onChainTraceId,
+            onChainMarketId: BigInt(onChain.market_id), agent: String(onChain.agent), traceHash: chainHash,
+            ledger: 0, txHash: '',
+          },
+          update: {},
+        });
+      }
+    }
+    if (foreignCopy) {
+      classified.status = TraceAuditStatus.FOREIGN_COPY;
+      classified.detail = { ...(classified.detail ?? {}), foreignAgent: foreignCopy.agent, txHash: foreignCopy.txHash };
+    }
+
     counts[classified.status] = (counts[classified.status] || 0) + 1;
     totalAudited++;
 
     // Safe relink for UNLINKED_IN_DB
     if (
+      classified.status !== TraceAuditStatus.FOREIGN_COPY &&
       classified.status === TraceAuditStatus.UNLINKED_IN_DB &&
       dbTrace &&
       dbTrace.onChainTraceId === null &&
@@ -877,7 +901,7 @@ export async function runTraceAudit(opts: TraceAuditOptions = {}): Promise<Trace
           lastAuditedAt: new Date(),
           // When verdict reader is absent (legacy mock), fall back to hash verification;
           // when present, verified is controlled strictly by trace_verdict === VALID (#306).
-          verified: hasVerdictReader
+          verified: classified.status === TraceAuditStatus.FOREIGN_COPY ? false : hasVerdictReader
             ? classified.status === TraceAuditStatus.VERIFIED && dbTrace.verdict === TraceVerdictKind.VALID
             : classified.status === TraceAuditStatus.VERIFIED,
         },

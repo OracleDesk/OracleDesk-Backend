@@ -337,6 +337,32 @@ const scenarios: Array<[string, (rig: Rig) => Promise<void>]> = [
     await denied(s, base({ rpm, estimate: 1, purposeClass: 'dispute', classPolicy: DEFAULT_CLASS_POLICY }), 'RATE_LIMITED');
   }],
 
+  ['canary calls have a separately capped daily class budget', async (rig) => {
+    const { DEFAULT_CLASS_POLICY } = await import('../src/lib/llm-budget-store');
+    const store = rig.process();
+    const params = base({
+      estimate: 100,
+      tokenBudget: 1_000,
+      costBudgetMicros: 1_000_000,
+      purposeClass: 'canary',
+      classPolicy: DEFAULT_CLASS_POLICY,
+    });
+    const lease = await ok(store, params);
+    await store.record(rec(params, lease.day, {
+      purposeClass: 'canary',
+      inputTokens: 100,
+    }));
+    assert.equal((await store.usage()).byClass.canary.tokens, 100);
+    const rejected = await denied(store, base({
+      estimate: 1,
+      tokenBudget: 1_000,
+      costBudgetMicros: 1_000_000,
+      purposeClass: 'canary',
+      classPolicy: DEFAULT_CLASS_POLICY,
+    }), 'BUDGET_EXCEEDED');
+    assert.equal(rejected.budgetReason, 'CLASS_CAP');
+  }],
+
   ['half-open breaker admits a second probe for dispute when primary probe is held by routine work (#327)', async (rig) => {
     const { DEFAULT_CLASS_POLICY } = await import('../src/lib/llm-budget-store');
     const s = rig.process();
@@ -625,6 +651,26 @@ test('OpenAI calls go through withLease, and getLlmUsage reports per-class consu
     assert.equal(usage.byClass.dispute.cap, Math.floor((usage.tokenBudget * 40) / 100));
   } finally {
     setOpenAIClient(null);
+    h.cleanup();
+  }
+});
+
+test('canary withLease calls are guarded and accounted in the canary usage class', async () => {
+  const h = await highLevel();
+  try {
+    await h.budget.withLease(
+      'anthropic',
+      { purpose: 'canary', priority: 'cron' },
+      20,
+      async () => ({
+        value: 'probe',
+        usage: { inputTokens: 12, outputTokens: 5, model: 'claude-sonnet-4-6' },
+      }),
+    );
+    const usage = await h.budget.getLlmUsage();
+    assert.equal(usage.byClass.canary.tokens, 17);
+    assert.equal(usage.byClass.canary.costMicros, 111);
+  } finally {
     h.cleanup();
   }
 });

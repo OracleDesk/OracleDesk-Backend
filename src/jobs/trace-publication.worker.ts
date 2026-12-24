@@ -29,6 +29,9 @@ import { ChainError } from '../services/stellar/errors';
 import { AgentPausedError } from '../services/agent-controls.service';
 import { agentSigner } from '../services/stellar/clients';
 import { defaultRegistryReader, type RegistryReader } from '../services/trace-audit.service';
+import { config as appConfig } from '../config';
+import { loadKeks, sealTrace, type TracePublicPart } from '../services/trace-crypto.service';
+import { canonicalBytesStrict } from '../utils/hash.util';
 
 const S = TracePublicationStatus;
 
@@ -191,6 +194,9 @@ async function loadTrace(ctx: Ctx, traceId: string) {
       id: true,
       traceHash: true,
       ipfsCid: true,
+      contentMode: true,
+      isPublic: true,
+      plaintextHash: true,
       onChainTraceId: true,
       market: { select: { onChainMarketId: true, status: true } },
     },
@@ -236,6 +242,13 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
         await update(ctx, row.id, { status: S.FAILED, lastError: 'NO_PAYLOAD' });
         return { row: { status: S.FAILED }, park: true };
       }
+      const alreadyPinned = await ctx.prisma.reasoningTrace.findUnique({
+        where: { id: row.traceId }, select: { traceHash: true, ipfsCid: true },
+      });
+      if (alreadyPinned?.traceHash && alreadyPinned.ipfsCid) {
+        await update(ctx, row.id, { status: S.AWAITING_MARKET, lastError: null });
+        return { row: { status: S.AWAITING_MARKET }, park: false };
+      }
       if (row.action === 'sell_yes' || row.action === 'sell_no') {
         const payload = row.payload as { entry?: { traceId?: string | null; onChainTraceId?: string | null } };
         const entryTraceId = payload.entry?.traceId;
@@ -250,10 +263,43 @@ async function advance(row: PublicationRow, ctx: Ctx): Promise<Advance> {
         }
       }
       try {
-        const pinned = await ctx.pin(row.payload as Record<string, unknown>, `oracledesk-trace-${row.traceId}`);
+        const payload = row.payload as Record<string, any>;
+        const trace = await ctx.prisma.reasoningTrace.findUnique({
+          where: { id: row.traceId },
+          select: { id: true, isPublic: true, contentMode: true },
+        });
+        let pinPayload = payload;
+        let sealed: ReturnType<typeof sealTrace> | null = null;
+        // Private traces are premium. Public traces remain plaintext by design.
+        if (appConfig.TRACE_CONFIDENTIAL && trace && !trace.isPublic && trace.contentMode !== 'SEALED_V1') {
+          const keks = loadKeks(appConfig);
+          const kek = keks.get(appConfig.TRACE_KEK_ACTIVE);
+          if (!kek) throw new AppError(503, 'TRACE_KEK_UNAVAILABLE', `Active trace KEK '${appConfig.TRACE_KEK_ACTIVE}' is not configured`);
+          const sources = Array.isArray(payload.sourcesUsed) ? payload.sourcesUsed : [];
+          const publicPart: TracePublicPart = {
+            traceId: row.traceId,
+            agentType: payload.agentType === 'TRADER' ? 'TRADER' : 'MARKET_MAKER',
+            decisionType: String(payload.decisionType ?? row.action),
+            market: payload.market ?? { backendId: String(payload.marketId ?? ''), onChainId: null },
+            probabilityEstimate: Number(payload.probabilityEstimate ?? 0.5),
+            marketProbability: Number(payload.marketProbability ?? 0.5),
+            edge: Number(payload.edge ?? 0),
+            previewSources: sources.slice(0, 2),
+            createdAt: String(payload.createdAt ?? new Date().toISOString()),
+          };
+          sealed = sealTrace(canonicalBytesStrict(payload), publicPart, kek);
+          pinPayload = sealed.envelope as unknown as Record<string, unknown>;
+        }
+        const pinned = await ctx.pin(pinPayload, `oracledesk-trace-${row.traceId}`);
         await ctx.prisma.reasoningTrace.update({
           where: { id: row.traceId },
-          data: { ipfsCid: pinned.cid, traceHash: pinned.hash },
+          data: sealed ? {
+            ipfsCid: pinned.cid,
+            traceHash: pinned.hash,
+            plaintextHash: sealed.plaintextHash,
+            contentMode: 'SEALED_V1',
+            traceKey: { upsert: { create: { kid: sealed.kid, wrappedKey: sealed.wrappedKey, plaintextHash: sealed.plaintextHash }, update: { kid: sealed.kid, wrappedKey: sealed.wrappedKey, plaintextHash: sealed.plaintextHash } } },
+          } : { ipfsCid: pinned.cid, traceHash: pinned.hash, contentMode: trace?.isPublic ? 'PLAINTEXT' : 'PLAINTEXT_LEGACY' },
         });
       } catch (err) {
         if (err instanceof AppError && err.code === 'IPFS_NOT_CONFIGURED') {

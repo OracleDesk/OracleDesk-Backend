@@ -22,11 +22,15 @@ import {
   getRedis,
   releaseLock,
   renewLock,
+  resyncSequence,
 } from '../../lib/redis';
+import { prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { ChainError } from './errors';
 import { rpcServer } from './clients';
 import { withTimeout } from '../../lib/resilience';
+import { raiseOpsAlert } from '../ops-alerts/engine';
+import { acquireSharedAgentLease } from './shared-agent-lease';
 
 /** Thrown inside the critical section when this holder lost its lock (#36). */
 export class SequenceLockLost extends Error {
@@ -47,18 +51,24 @@ export class SequenceReentrancy extends Error {
 export interface SequenceContext {
   account: Account;
   fence: number;
+  /** Aborted when `opts.signal` aborts or `maxHoldMs` is reached (#409). */
+  signal: AbortSignal;
   renew(): Promise<void>;
   /** Throws SequenceLockLost if the lock expired or was taken over. */
   assertHeld(): void;
   /** Advance the cached sequence on an accepted submission. */
   advanceSequence(): Promise<void>;
+  /** Reserve the allocated sequence (e.g. after send timeout or unknown outcome). */
+  reserveAllocated(): Promise<void>;
   /** Re-read the sequence from RPC after a bad-sequence rejection. */
-  resync(): Promise<void>;
+  resync(reason?: 'bad-sequence'): Promise<void>;
 }
 
 export interface SequenceDeps {
-  rpc: Pick<rpc.Server, 'getAccount'>;
+  rpc: Pick<rpc.Server, 'getAccount' | 'getLatestLedger'>;
   redis?: ReturnType<typeof getRedis>;
+  db?: Pick<typeof prisma, 'chainTransaction'>;
+  acquireAgentLease: typeof acquireSharedAgentLease;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
@@ -84,6 +94,8 @@ function deps(override: Partial<SequenceDeps> = {}): Required<SequenceDeps> {
   const base: Required<SequenceDeps> = {
     rpc: override.rpc ?? testDeps?.rpc ?? rpcServer,
     redis: override.redis ?? testDeps?.redis ?? getRedis(),
+    db: override.db ?? testDeps?.db ?? prisma,
+    acquireAgentLease: override.acquireAgentLease ?? testDeps?.acquireAgentLease ?? acquireSharedAgentLease,
     now: override.now ?? testDeps?.now ?? Date.now,
     sleep: override.sleep ?? testDeps?.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms))),
     random: override.random ?? testDeps?.random ?? Math.random,
@@ -100,14 +112,58 @@ export function setSequenceDepsForTest(next: Partial<SequenceDeps> | null): void
   testDeps = next;
 }
 
-/** Reads the account sequence from RPC and caches it. Returns the raw sequence. */
-export async function syncSequence(account: string, override: Partial<SequenceDeps> = {}): Promise<bigint> {
+/** Reads the raw account sequence from RPC without modifying Redis (#406). */
+export async function readRpcSequence(account: string, override: Partial<SequenceDeps> = {}): Promise<bigint> {
   const d = deps(override);
   const remote = await withTimeout('rpc-read', () => d.rpc.getAccount(account));
-  const seq = BigInt(remote.sequenceNumber());
-  await d.redis.set(keys(account).seq, seq.toString());
-  logger.info({ account, sequence: seq.toString() }, 'sequence: synced from RPC');
-  return seq;
+  return BigInt(remote.sequenceNumber());
+}
+
+/**
+ * Initialises the cached sequence in Redis using SET NX when absent (#406).
+ * Never overwrites an existing cached value.
+ */
+export async function initSequenceIfAbsent(account: string, override: Partial<SequenceDeps> = {}): Promise<bigint> {
+  const d = deps(override);
+  const seqKey = keys(account).seq;
+  const existing = await d.redis.get(seqKey);
+  if (existing !== null) return BigInt(existing);
+  const seq = await readRpcSequence(account, d);
+  const set = await d.redis.set(seqKey, seq.toString(), 'NX');
+  if (set === 'OK') {
+    logger.info({ account, sequence: seq.toString() }, 'sequence: initialised from RPC');
+    return seq;
+  }
+  const raced = await d.redis.get(seqKey);
+  return raced !== null ? BigInt(raced) : seq;
+}
+
+/** @deprecated Use `initSequenceIfAbsent` instead. */
+export const syncSequence = initSequenceIfAbsent;
+
+/**
+ * Proves that no in-flight outbox envelope for `account` above `rpcSeq` can
+ * still land on chain (its `maxTime` is strictly behind `ledgerCloseSecs`).
+ * Rows without `maxTime` block lowering (#406).
+ */
+export async function proveNoPendingAbove(
+  account: string,
+  rpcSeq: bigint,
+  ledgerCloseSecs: number,
+  db: Pick<typeof prisma, 'chainTransaction'> = prisma,
+): Promise<boolean> {
+  const rows = await db.chainTransaction.findMany({
+    where: {
+      source: account,
+      status: { in: ['SIGNED', 'SUBMITTED', 'PENDING'] },
+      sequence: { not: null },
+    },
+    select: { sequence: true, maxTime: true },
+  });
+  return rows.every((r) => {
+    if (BigInt(r.sequence!) <= rpcSeq) return true;
+    return r.maxTime !== null && Number(r.maxTime) < ledgerCloseSecs;
+  });
 }
 
 /**
@@ -119,7 +175,7 @@ export async function syncSequence(account: string, override: Partial<SequenceDe
 export async function withSourceAccount<T>(
   account: string,
   fn: (ctx: SequenceContext) => Promise<T>,
-  opts: { waitMs?: number; signal?: AbortSignal; deps?: Partial<SequenceDeps> } = {},
+  opts: { waitMs?: number; maxHoldMs?: number; signal?: AbortSignal; deps?: Partial<SequenceDeps> } = {},
 ): Promise<T> {
   const d = deps(opts.deps);
   const { lock, seq: seqKey, fence: fenceKey } = keys(account);
@@ -127,15 +183,20 @@ export async function withSourceAccount<T>(
   const alreadyHeld = heldAccounts.getStore();
   if (alreadyHeld?.has(account)) throw new SequenceReentrancy(account);
 
+  const waitMs = opts.waitMs ?? config.SEQ_LOCK_WAIT_MS;
+  const sharedAgentLease = config.CHAIN_EXECUTION_MODE === 'live'
+    ? await d.acquireAgentLease(account, waitMs, opts.signal)
+    : null;
   let handle;
   try {
-    handle = await acquireLock(lock, config.SEQ_LOCK_TTL_MS, opts.waitMs ?? config.SEQ_LOCK_WAIT_MS, {
+    handle = await acquireLock(lock, config.SEQ_LOCK_TTL_MS, waitMs, {
       redis: d.redis,
       now: d.now,
       sleep: d.sleep,
       random: d.random,
     });
   } catch (err) {
+    await sharedAgentLease?.release();
     // Fail closed: never fall back to an unlocked submission.
     throw new ChainError(
       `could not take the source-account lock for ${account}`,
@@ -145,16 +206,33 @@ export async function withSourceAccount<T>(
     );
   }
   if (!handle) {
+    await sharedAgentLease?.release();
     throw new ChainError(`timed out waiting for the source-account lock for ${account}`, null, {
       account,
-      waitMs: opts.waitMs ?? config.SEQ_LOCK_WAIT_MS,
+      waitMs,
       retriable: true,
     }, 'SEQUENCE_LOCK_TIMEOUT');
   }
 
   const startedAt = d.now();
+  const maxHoldMs = opts.maxHoldMs ?? config.SEQ_LOCK_MAX_HOLD_MS;
   let lost = false;
+  const holdController = new AbortController();
+  const onParentAbort = () => holdController.abort(opts.signal?.reason);
+  if (opts.signal?.aborted) {
+    holdController.abort(opts.signal.reason);
+  } else {
+    opts.signal?.addEventListener('abort', onParentAbort, { once: true });
+  }
   const heartbeat = setInterval(() => {
+    const heldMs = d.now() - startedAt;
+    if (heldMs >= maxHoldMs) {
+      lost = true;
+      clearInterval(heartbeat);
+      logger.warn({ account, heldMs, maxHoldMs, phase: 'heartbeat' }, 'sequence: lock hold cap reached');
+      holdController.abort(new SequenceLockLost(account));
+      return;
+    }
     void renewLock(lock, handle!.token, config.SEQ_LOCK_TTL_MS, d.redis)
       .then((ok) => {
         if (!ok) lost = true;
@@ -169,31 +247,85 @@ export async function withSourceAccount<T>(
   next.add(account);
 
   const advance = async (value: bigint) => {
-    await advanceSequenceInRedis(seqKey, fenceKey, value, handle!.fence, d.redis);
+    await advanceSequenceInRedis(seqKey, fenceKey, lock, value, handle!.fence, handle!.token, d.redis);
   };
 
   // Read (or initialise) the cached sequence and hand the build an Account
   // carrying it; the SDK increments by one when it builds the transaction.
-  let allocated = await currentSequence(account, seqKey, d);
+  let allocated: bigint;
+  try {
+    allocated = await currentSequence(account, seqKey, d);
+  } catch (err) {
+    opts.signal?.removeEventListener('abort', onParentAbort);
+    clearInterval(heartbeat);
+    await sharedAgentLease?.release();
+    await releaseLock(lock, handle.token, d.redis).catch((releaseErr) =>
+      logger.error({ err: releaseErr, account }, 'sequence: failed to release lock after sequence read failure'),
+    );
+    throw err;
+  }
   const accountObj = new Account(account, allocated.toString());
 
   const ctx: SequenceContext = {
     account: accountObj,
     fence: handle.fence,
+    signal: holdController.signal,
     renew: async () => {
+      const heldMs = d.now() - startedAt;
+      if (heldMs >= maxHoldMs || lost) {
+        lost = true;
+        if (!holdController.signal.aborted) {
+          logger.warn({ account, heldMs, maxHoldMs, phase: 'renew' }, 'sequence: lock hold cap reached');
+          holdController.abort(new SequenceLockLost(account));
+        }
+        return;
+      }
       const ok = await renewLock(lock, handle!.token, config.SEQ_LOCK_TTL_MS, d.redis);
       if (!ok) lost = true;
     },
     assertHeld: () => {
       if (lost) throw new SequenceLockLost(account);
+      sharedAgentLease?.assertHeld();
     },
     advanceSequence: () => advance(allocated + 1n),
-    resync: async () => {
-      const fresh = await syncSequence(account, d);
-      if (fresh > allocated) {
-        // A newer holder advanced past us; adopt its value rather than regress.
-        allocated = fresh;
-        accountObj.sequenceNumber = () => fresh.toString();
+    reserveAllocated: () => advance(allocated + 1n),
+    resync: async (_reason: 'bad-sequence' = 'bad-sequence') => {
+      const rpcSeq = await readRpcSequence(account, d);
+      const k = { seq: seqKey, fence: fenceKey, lock };
+      let r = await resyncSequence(
+        k,
+        { token: handle!.token, fence: handle!.fence, rpcSeq, mode: 'raise' },
+        d.redis,
+      );
+      if (r === 'KEPT_HIGHER' && rpcSeq < allocated) {
+        const ledger = await withTimeout('rpc-read', () => d.rpc.getLatestLedger());
+        const closeTime = Number((ledger as { closeTime?: number | string | null }).closeTime ?? 0);
+        if (await proveNoPendingAbove(account, rpcSeq, closeTime, d.db)) {
+          r = await resyncSequence(
+            k,
+            { token: handle!.token, fence: handle!.fence, rpcSeq, mode: 'lower' },
+            d.redis,
+          );
+        } else {
+          await raiseOpsAlert({
+            subjectType: 'sequence_diverged',
+            subjectKey: account,
+            severity: 'CRITICAL',
+            summary: `Sequence cache ahead of network for ${account} with pending envelopes`,
+            detail: { account, rpcSeq: rpcSeq.toString(), allocated: allocated.toString() },
+          });
+          throw new ChainError(
+            'cached sequence is ahead of the network with envelopes still able to land',
+            null,
+            { account, rpcSeq: rpcSeq.toString(), allocated: allocated.toString() },
+            'SEQUENCE_DIVERGED',
+          );
+        }
+      }
+      if (r === 'NOT_OWNER' || r === 'STALE_FENCE') throw new SequenceLockLost(account);
+      if (r === 'WRITTEN') {
+        allocated = rpcSeq;
+        accountObj.sequenceNumber = () => rpcSeq.toString();
       }
     },
   };
@@ -201,9 +333,11 @@ export async function withSourceAccount<T>(
   try {
     return await heldAccounts.run(next, () => fn(ctx));
   } finally {
+    opts.signal?.removeEventListener('abort', onParentAbort);
     clearInterval(heartbeat);
     const heldMs = d.now() - startedAt;
     if (heldMs > 10_000) logger.warn({ account, heldMs }, 'sequence: source-account lock held for a long time');
+    await sharedAgentLease?.release();
     await releaseLock(lock, handle.token, d.redis).catch((err) =>
       logger.error({ err, account }, 'sequence: failed to release source-account lock'),
     );
@@ -213,7 +347,7 @@ export async function withSourceAccount<T>(
 async function currentSequence(account: string, seqKey: string, d: Required<SequenceDeps>): Promise<bigint> {
   const cached = await d.redis.get(seqKey);
   if (cached !== null) return BigInt(cached);
-  return syncSequence(account, d);
+  return initSequenceIfAbsent(account, d);
 }
 
 /**

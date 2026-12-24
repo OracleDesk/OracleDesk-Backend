@@ -24,6 +24,8 @@ export interface SocketUser {
   exp: number;
 }
 
+// PREMIUM_DEVICE_EVICTED is sent by premium-session.service via notifyUser; without it
+// emitToUser throws and the eviction notice is silently dropped (#401).
 export const PRIVATE_EVENTS = [
   'PAYMENT_CONFIRMED',
   'PASS_EXPIRING',

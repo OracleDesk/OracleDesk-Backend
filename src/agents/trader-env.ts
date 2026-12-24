@@ -9,6 +9,7 @@ import { aggregateSignals } from '../services/ingestion.service';
 import { executeTrade } from '../services/trade.service';
 import { decisionPrice, type DecisionPrice } from '../services/market-price.service';
 import { config } from '../config';
+import { currentContext } from '../lib/context';
 import { ForecastSession, forecastMarket, rankForForecast, type ForecastMarket } from '../services/forecast.service';
 import { exitPosition } from '../services/exit.service';
 import {
@@ -362,7 +363,16 @@ export function prodTraderEnv(): TraderEnv {
       await markOpenPositions();
     },
 
-    stopLoss: (position) => enforceStopLoss(position.id),
+    async stopLoss(position) {
+      if (config.CHAIN_EXECUTION_MODE === 'dry-run') {
+        const simulatedExit = await prisma.positionExit.findFirst({
+          where: { positionId: position.id, reason: 'STOP_LOSS', status: 'SIMULATED' },
+          select: { id: true },
+        });
+        if (simulatedExit) return { shouldClose: false };
+      }
+      return enforceStopLoss(position.id);
+    },
 
     evaluatePredicates: (position, asOf, cycleId) =>
       evaluatePositionPredicates(position.id, asOf, cycleId),
@@ -430,7 +440,10 @@ export function prodTraderEnv(): TraderEnv {
           method:     order.correlation.method ?? 'matrix',
           snapshotId: order.correlation.snapshotId ?? null,
         },
-      }, undefined, { upstreamProvenance: forecastProvenance });
+      }, currentContext()?.kind === 'http'
+        ? { purpose: 'admin_trace_hedge', priority: 'admin' }
+        : { purpose: 'trader_trace_hedge', priority: 'cron' },
+      { upstreamProvenance: forecastProvenance });
 
       // Execute trade (Never abort between chain write and DB update)
       const result = await executeTrade({
@@ -461,7 +474,10 @@ export function prodTraderEnv(): TraderEnv {
     // A real exit: agent_sell on-chain, the position changes only once it confirms (#77).
     async exit(positionId, reason) {
       const result = await exitPosition(positionId, { reason });
-      return { ok: result.status === 'CONFIRMED' || result.status === 'SIMULATED', ...(result.code ? { reason: result.code } : {}) };
+      return {
+        ok: result.status === 'CONFIRMED',
+        ...(result.status === 'SIMULATED' ? { reason: 'SIMULATED' } : result.code ? { reason: result.code } : {}),
+      };
     },
 
     async recordDecision(d) {

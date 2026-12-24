@@ -398,7 +398,7 @@ async function evaluateConfiguration(
             }
             const res = await callLLMStructured(forecastSpec, { system, user }, {
               maxTokens: 1500,
-              ctx: { purpose: 'forecast', priority: 'cron' },
+              ctx: { purpose: 'eval', priority: 'admin' },
               task: 'forecasting',
               prompt: { id: promptDef.id, version: promptDef.version, hash: promptDef.contentHash },
             });

@@ -1,4 +1,4 @@
-import { rpc, xdr } from '@stellar/stellar-sdk';
+import { rpc, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { AppError } from '../../lib/app-error';
 import { readClients } from './clients';
 import { CONTRACTS } from '../../config/contracts';
@@ -16,6 +16,32 @@ export function innerTransaction(envelope: xdr.TransactionEnvelope): xdr.Transac
     default:
       throw new AppError(400, 'PAYMENT_WRONG_TOKEN', 'Unsupported transaction envelope');
   }
+}
+
+export function transactionHashes(
+  response: Pick<rpc.Api.GetTransactionResponse, 'txHash' | 'envelopeXdr'>,
+  networkPassphrase: string,
+): { innerHash: string; outerHash: string } {
+  const outerHash = response.txHash.toLowerCase();
+  if (!response.envelopeXdr || response.envelopeXdr.switch().name !== 'envelopeTypeTxFeeBump') {
+    return { innerHash: outerHash, outerHash };
+  }
+
+  const parsedOuter = TransactionBuilder.fromXDR(
+    response.envelopeXdr.toXDR('base64'),
+    networkPassphrase,
+  );
+  const envelopeOuterHash = parsedOuter.hash().toString('hex');
+  if (outerHash !== envelopeOuterHash) {
+    throw new AppError(502, 'CHAIN_TX_HASH_MISMATCH', 'RPC transaction hash does not match its fee-bump envelope');
+  }
+
+  const innerEnvelope = xdr.TransactionEnvelope.envelopeTypeTx(innerTransaction(response.envelopeXdr));
+  const innerHash = TransactionBuilder.fromXDR(
+    innerEnvelope.toXDR('base64'),
+    networkPassphrase,
+  ).hash().toString('hex');
+  return { innerHash, outerHash };
 }
 
 export interface TransactionReader {

@@ -332,7 +332,9 @@ test('admin outbox console: chain.outbox.* permissions, step-up and one audit ro
     role: prisma.adminRoleAssignment.findUnique,
     audit: prisma.adminAuditLog.create,
     chainTransaction: (prisma as any).chainTransaction,
+    queryRaw: (prisma as any).$queryRaw,
   };
+  (prisma as any).$queryRaw = async () => [{ now: new Date() }];
   (prisma.adminRoleAssignment.findUnique as any) = async ({ where }: { where: { walletAddress: string } }) => {
     const r = roles[where.walletAddress];
     return r ? { roleName: r.roleName, role: { permissions: r.permissions.map((permissionKey) => ({ permissionKey })) } } : null;
@@ -354,7 +356,6 @@ test('admin outbox console: chain.outbox.* permissions, step-up and one audit ro
       return { count: 1 };
     },
   };
-  outbox.setRowLeaseRedisForTest(new FakeRedis() as never);
 
   const fresh = (wallet: string) => signToken(`u-${wallet.slice(0, 6)}`, wallet);
   const stale = (wallet: string) => signToken(`u-${wallet.slice(0, 6)}`, wallet, { authTime: Math.floor(Date.now() / 1000) - 7 * 24 * 3600 });
@@ -413,6 +414,6 @@ test('admin outbox console: chain.outbox.* permissions, step-up and one audit ro
     (prisma.adminRoleAssignment.findUnique as any) = orig.role;
     (prisma.adminAuditLog.create as any) = orig.audit;
     (prisma as any).chainTransaction = orig.chainTransaction;
-    outbox.setRowLeaseRedisForTest(null);
+    (prisma as any).$queryRaw = orig.queryRaw;
   }
 });
