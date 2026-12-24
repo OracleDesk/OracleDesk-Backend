@@ -38,6 +38,8 @@ import {
   type TreasuryBudget,
 } from '../services/treasury-budget.service';
 import type { SizingRecord } from './trader-policy';
+import { getLatestRiskSnapshot } from '../services/portfolio-risk.service';
+import type { RiskSnapshotView } from '../services/risk-gate.service';
 import { readInflightExposure, type InflightExposure } from '../services/inflight-exposure.service';
 import { recordDrawdownPause, utcStartOfDay, type DrawdownEvaluation } from '../services/hedging.service';
 import type {
@@ -154,6 +156,8 @@ export interface TraderEnv {
   clock: Clock;
   /** Treasury capital and caps (#76). Throws when they cannot be read; the cycle then trades nothing. */
   budget(): Promise<TreasuryBudget>;
+  /** The latest portfolio risk snapshot (#483); null when there is none to size against. */
+  riskSnapshot?(): Promise<RiskSnapshotView | null>;
   /** The treasury's cumulative spend on a market, as max_market counts it (#76). */
   marketExposure(marketId: string): Promise<MarketExposure>;
   openPositions(): Promise<PositionView[]>;
@@ -233,6 +237,40 @@ export async function poolFromChain(onChainMarketId: bigint, deps: PoolDeps = de
   };
 }
 
+async function latestRiskView(): Promise<RiskSnapshotView | null> {
+  try {
+    const row = (await getLatestRiskSnapshot()) as {
+      id: string;
+      computedAt: Date;
+      metrics: unknown;
+      flags: unknown;
+    } | null;
+    if (!row) return null;
+    const metrics = (row.metrics ?? {}) as Record<string, string | undefined>;
+    const flags = (row.flags ?? {}) as { truncated?: boolean; unvalued?: number };
+    const { worstCaseRaw, es95Raw, var99Raw } = metrics;
+    // A missing metric is a degraded snapshot, not a zero.
+    if (worstCaseRaw === undefined || es95Raw === undefined || var99Raw === undefined) return null;
+    const newest = await prisma.position.findFirst({
+      where: { status: 'OPEN' },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+    return {
+      id: row.id,
+      evaluatedAt: row.computedAt,
+      worstCaseRaw: BigInt(worstCaseRaw),
+      es95Raw: BigInt(es95Raw),
+      var99Raw: BigInt(var99Raw),
+      flags: { truncated: Boolean(flags.truncated), unvalued: flags.unvalued ?? 0 },
+      newestPositionAt: newest?.createdAt ?? null,
+    };
+  } catch (err) {
+    logger.warn({ err: (err as Error)?.message }, 'Portfolio risk snapshot read failed');
+    return null;
+  }
+}
+
 /** Production env: Prisma, the chain service, the reasoning service and the wall clock. */
 export function prodTraderEnv(): TraderEnv {
   // One env per cycle, so one forecast budget per cycle (#75).
@@ -244,6 +282,8 @@ export function prodTraderEnv(): TraderEnv {
     },
 
     budget: () => readTreasuryBudget(),
+
+    riskSnapshot: latestRiskView,
 
     async marketExposure(marketId) {
       const market = await prisma.market.findUnique({ where: { id: marketId }, select: { onChainMarketId: true } });

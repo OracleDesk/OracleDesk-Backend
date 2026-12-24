@@ -175,6 +175,28 @@ test('retry refuses runs that are not NEEDS_ATTENTION', async () => {
   await assert.rejects(() => saga.retryRun(id), /NEEDS_ATTENTION/);
 });
 
+test('cancel and retry refuse a leased run and bump the fence of an idle one', async () => {
+  const { rows } = await installFakeRuns();
+  const { prisma } = await import('../src/lib/prisma');
+  (prisma as any).$transaction = async (fn: any) => fn(prisma);
+  const saga = await import('../src/services/market-saga.service');
+  const lease = () => ({ lockedBy: 'worker', lockedUntil: new Date(Date.now() + 60_000) });
+
+  const busy = await saga.startRun('admin');
+  Object.assign(rows.get(busy)!, { state: 'SIGNALS_READY', ...lease() });
+  await assert.rejects(() => saga.cancelRun(busy), (err: any) => err.code === 'RUN_LEASED');
+  assert.equal(rows.get(busy)!.state, 'SIGNALS_READY');
+
+  Object.assign(rows.get(busy)!, { lockedBy: null, lockedUntil: null });
+  const fence = rows.get(busy)!.fence;
+  await saga.cancelRun(busy);
+  assert.equal(rows.get(busy)!.fence, fence + 1);
+
+  const parked = await saga.startRun('admin');
+  Object.assign(rows.get(parked)!, { state: 'NEEDS_ATTENTION', lastError: { step: 'TRACE_ENQUEUED' }, ...lease() });
+  await assert.rejects(() => saga.retryRun(parked), (err: any) => err.code === 'RUN_LEASED');
+});
+
 test('cancel before anything is pinned succeeds; after the market step it is refused', async () => {
   const { rows } = await installFakeRuns();
   const { prisma } = await import('../src/lib/prisma');

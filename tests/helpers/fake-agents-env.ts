@@ -228,6 +228,7 @@ export async function installFakeAgentsEnv(opts: {
   const prevChain = setChainOverrides({
     marketCoreConfig: log('marketCoreConfig', async () => ({ paused: false, default_fee_bps: 100 }) as any),
     treasuryAvailableCapital: log('treasuryAvailableCapital', async () => 10_000n * USDC),
+    treasuryLiquidAndQueue: log('treasuryLiquidAndQueue', async () => ({ liquidRaw: 10_000n * USDC, queueReservedRaw: 0n })),
     treasuryRiskConfig: log('treasuryRiskConfig', async () => ({ agent: 'G', collateral: 'C', market_core: 'M', max_trade: 1_000n * USDC, max_market: 5_000n * USDC, max_daily: 5_000n * USDC })),
     treasuryDailyUsage: log('treasuryDailyUsage', async () => ({ amount: 0n, day_start: 0n })),
     marketCount: log('marketCount', async () => 0n),

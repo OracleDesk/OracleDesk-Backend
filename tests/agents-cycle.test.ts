@@ -331,7 +331,7 @@ test('trader: no ACTIVE markets → cycle completes without LLM calls', async ()
     assert.deepEqual(kinds(cassette), ['http', 'http', 'http', 'http', 'http', 'http'], 'signals only, no LLM');
     assert.deepEqual(hosts(cassette), SOURCE_HOSTS);
     assert.ok(!env.chain.some((c) => c.fn === 'agentBuy' || c.fn === 'agentSell'));
-    assert.deepEqual(env.chain.filter((c) => c.fn.startsWith('treasury')).map((c) => c.fn).sort(), ['treasuryAvailableCapital', 'treasuryDailyUsage', 'treasuryRiskConfig']);
+    assert.deepEqual(env.chain.filter((c) => c.fn.startsWith('treasury')).map((c) => c.fn).sort(), ['treasuryDailyUsage', 'treasuryLiquidAndQueue', 'treasuryRiskConfig']);
     assert.equal(env.db.rows('trade').length, 0);
     assert.ok(!logs(env).includes('CYCLE_FAILED'));
   });

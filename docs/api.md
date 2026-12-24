@@ -1955,6 +1955,13 @@ user's sockets on every instance through the socket.io Redis Streams adapter
 `EVENT_BUS_ENABLED=false` there is no adapter and an event reaches only sockets
 connected to the instance that emitted it.
 
+**Split process roles.** With `PROCESS_ROLE=worker` or `indexer` there are no
+sockets in the process; it publishes private events to the same adapter stream
+and the `api` pod holding the user's socket delivers them. This needs
+`EVENT_BUS_ENABLED=true`. Delivery is best-effort: nothing is stored, so a user
+who is offline does not receive the event later. Private events never go on the
+public event bus.
+
 ### Private events
 
 Sent only to the owner's room, never broadcast, and never contain another
@@ -2019,6 +2026,13 @@ and sign it in their own wallet.
   },
   "instructions": "Review and sign market_core.sell in the follower wallet. This quote may change before submission."
 }
+```
+
+#### `PREMIUM_DEVICE_EVICTED`
+When a premium session device is revoked. `label` may be null.
+
+```json
+{ "deviceId": "string", "label": "string | null" }
 ```
 
 ### Public events
@@ -2216,10 +2230,10 @@ Permission `markets.generate`. The full run: `state`, `attempts`, `nextAttemptAt
 Permission `markets.generate` + step-up. Starts an admin-triggered saga run in the background. 202 `{ runId }`.
 
 #### `POST /admin/generation-runs/:id/cancel`
-Permission `markets.generate` + step-up. Body: `{ reason? }`. Allowed while the run (or, for `NEEDS_ATTENTION`, its failed step) is before `MARKET_PERSISTED`, i.e. before anything is pinned or submitted. A linked `PENDING` market is set to `CANCELLED`; an uncommitted dedup reservation is released. Otherwise 400 `CANNOT_CANCEL_AFTER_PIN`.
+Permission `markets.generate` + step-up. Body: `{ reason? }`. Allowed while the run (or, for `NEEDS_ATTENTION`, its failed step) is before `MARKET_PERSISTED`, i.e. before anything is pinned or submitted. A linked `PENDING` market is set to `CANCELLED`; an uncommitted dedup reservation is released. Otherwise 400 `CANNOT_CANCEL_AFTER_PIN`. The run must be idle: a live worker lease returns 409 `RUN_LEASED` (try again once it ends), and a run that changed since it was read returns 409 `RUN_STATE_CHANGED`. A successful cancel increments `fence`, so a worker holding an older claim cannot write over it.
 
 #### `POST /admin/generation-runs/:id/retry`
-Permission `markets.generate` + step-up. Resets a `NEEDS_ATTENTION` run to `lastError.step` with `attempts = 0` and resumes it in the background. 202 with the run. 400 `RUN_NOT_RETRYABLE` for any other state.
+Permission `markets.generate` + step-up. Resets a `NEEDS_ATTENTION` run to `lastError.step` with `attempts = 0` and resumes it in the background. 202 with the run. 400 `RUN_NOT_RETRYABLE` for any other state. Like cancel, retry applies only to an idle run (409 `RUN_LEASED` or `RUN_STATE_CHANGED`) and increments `fence`.
 
 ## Source Weight Sets (auth, admin, #223)
 

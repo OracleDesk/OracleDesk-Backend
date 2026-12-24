@@ -940,11 +940,17 @@ export const envObjectSchema = z
       .pipe(z.number().min(0).max(1)),
     RISK_MAX_DURATION_MS: z.string().default('10000').transform(Number)
       .pipe(z.number().int().positive()),
-    // Expected-shortfall gate (bps of bankroll); off by default. Exported by the
-    // service, not yet enforced by any caller.
+    // Portfolio risk gate on trader orders (#483), in bps of treasury capital;
+    // off by default. The snapshot must be younger than the max age.
     RISK_GATE_ENABLED: boolDefault('false'),
     RISK_MAX_ES_BPS: z.string().default('500').transform(Number)
       .pipe(z.number().int().min(0).max(10_000)),
+    RISK_MAX_WORST_CASE_BPS: z.string().default('2000').transform(Number)
+      .pipe(z.number().int().min(0).max(10_000)),
+    RISK_MAX_VAR99_BPS: z.string().default('800').transform(Number)
+      .pipe(z.number().int().min(0).max(10_000)),
+    RISK_SNAPSHOT_MAX_AGE_MS: z.string().default('1800000').transform(Number)
+      .pipe(z.number().int().min(900_001)),
 
     // ── Market lifecycle reconciler (Issue #83) ───────────────────────────
     RECONCILE_ENABLED: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
