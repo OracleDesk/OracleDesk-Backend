@@ -13,7 +13,7 @@
  * source-account auth satisfies `signer.require_auth()`, and later broadcasts
  * the transaction the signer signed, only if it is exactly the prepared one.
  */
-import { Keypair, TransactionBuilder, type xdr } from '@stellar/stellar-sdk';
+import { Keypair, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import type { Market } from '@prisma/client';
 import { Prisma as PrismaNs } from '@prisma/client';
 import { config } from '../config';
@@ -66,6 +66,7 @@ export interface SignerPortalDeps {
   rpc: {
     sendTransaction(tx: ReturnType<typeof TransactionBuilder.fromXDR>): Promise<any>;
     getTransaction(hash: string): Promise<any>;
+    getLatestLedger(): Promise<any>;
   };
   now(): Date;
   /** How long submit waits for the ledger before answering 202. */
@@ -341,10 +342,28 @@ export async function submitEvidenceTrace(marketId: string, wallet: string, evid
   if (parsed.hash().toString('hex') !== prepared.hash().toString('hex')) throw new AppError(409, 'PREPARED_TX_MISMATCH', 'This is not the prepared evidence trace transaction');
   const keypair = Keypair.fromPublicKey(wallet);
   if (!parsed.signatures.some((s) => { try { return s.hint().equals(keypair.signatureHint()) && keypair.verify(parsed.hash(), s.signature()); } catch { return false; } })) throw new AppError(400, 'SIGNATURE_INVALID', 'The transaction is not signed by the signer wallet');
+  const hash = parsed.hash().toString('hex');
   const sent = await deps.rpc.sendTransaction(parsed).catch(() => null);
   if (!sent || sent.status === 'ERROR') throw new AppError(502, 'BROADCAST_FAILED', 'The evidence trace could not be sent to the network');
-  await prisma.attestationEvidence.update({ where: { id: evidence.id }, data: { traceTxHash: parsed.hash().toString('hex'), ...(traceId === undefined ? {} : { onChainTraceId: traceId }), status: traceId === undefined ? 'TRACE_SUBMITTED' : 'TRACE_CONFIRMED' } });
-  return { evidenceId, status: traceId === undefined ? 'SUBMITTED' : 'CONFIRMED', txHash: parsed.hash().toString('hex'), traceId: traceId?.toString() ?? null };
+  const result = await deps.rpc.getTransaction(hash).catch(() => null);
+  let confirmedTraceId: bigint | null = null;
+  if (result?.status === 'SUCCESS' && result.returnValue != null) {
+    try {
+      const value = Buffer.isBuffer(result.returnValue)
+        ? xdr.ScVal.fromXDR(result.returnValue)
+        : typeof result.returnValue === 'string'
+          ? xdr.ScVal.fromXDR(result.returnValue, 'base64')
+          : result.returnValue;
+      const decoded = (value as xdr.ScVal).u64();
+      confirmedTraceId = BigInt(decoded.toString());
+    } catch { confirmedTraceId = null; }
+  }
+  if (traceId !== undefined && confirmedTraceId !== null && traceId !== confirmedTraceId) {
+    throw new AppError(409, 'TRACE_ID_MISMATCH', 'The supplied trace id does not match the confirmed transaction result');
+  }
+  const confirmed = confirmedTraceId !== null;
+  await prisma.attestationEvidence.update({ where: { id: evidence.id }, data: { traceTxHash: hash, ...(confirmed ? { onChainTraceId: confirmedTraceId } : {}), status: confirmed ? 'TRACE_CONFIRMED' : 'TRACE_SUBMITTED' } });
+  return { evidenceId, status: confirmed ? 'CONFIRMED' : 'SUBMITTED', txHash: hash, traceId: confirmedTraceId?.toString() ?? null };
 }
 
 // ─── Prepare ─────────────────────────────────────────────────────────────
@@ -384,10 +403,14 @@ function simulationError(text: string): AppError {
 
 async function settleInFlight(row: { id: string; txHash: string | null; validUntil: Date }) {
   // A SUBMITTED row whose result we never saw: ask the network before deciding.
-  if (!row.txHash) return null;
+  if (!row.txHash) {
+    throw new AppError(409, 'ATTESTATION_IN_FLIGHT', 'An attestation submission is being recovered; wait before preparing another transaction');
+  }
   const result = await deps.rpc.getTransaction(row.txHash).catch(() => null);
   if (!result || result.status === 'NOT_FOUND') {
-    if (deps.now() < row.validUntil) {
+    const ledger = await deps.rpc.getLatestLedger().catch(() => null);
+    const ledgerClose = Number(ledger?.latestLedgerCloseTime ?? 0);
+    if (!ledgerClose || ledgerClose < Math.floor(row.validUntil.getTime() / 1000) + 60) {
       throw new AppError(409, 'ATTESTATION_IN_FLIGHT', 'An attestation for this outcome was already broadcast; wait for it to confirm');
     }
     await prisma.signerAttestation.update({ where: { id: row.id }, data: { status: 'FAILED', error: 'EXPIRED_UNCONFIRMED' } });
@@ -642,6 +665,17 @@ export async function submitAttestation(marketId: string, wallet: string, signed
 
 export async function getProgress(marketId: string, wallet: string) {
   const { market, spec, onChainMarketId } = await assertMarketSigner(marketId, wallet);
+
+  // A portal read also settles submissions left behind by a prior request or
+  // process crash, so confirmed on-chain votes are reflected without another
+  // prepare call from the original signer.
+  const submitted = await prisma.signerAttestation.findMany({ where: { onChainMarketId, status: 'SUBMITTED' } });
+  for (const row of submitted) {
+    try { await settleInFlight(row); }
+    catch (err) {
+      logger.debug({ err: err instanceof Error ? err.message : err, attestationId: row.id }, 'Signer portal: attestation still in flight');
+    }
+  }
 
   const rows = await prisma.signerAttestation.findMany({
     where: { onChainMarketId, status: 'CONFIRMED' },

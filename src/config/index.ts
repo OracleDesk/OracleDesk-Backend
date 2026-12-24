@@ -275,6 +275,8 @@ export const envObjectSchema = z
 
     // ── Stellar ───────────────────────────────────────────────────────────
     STELLAR_RPC_URL: z.string().url().default('https://soroban-testnet.stellar.org'),
+    /** HTTP transport timeout (ms) applied to every rpc.Server httpClient (#409). */
+    STELLAR_RPC_TRANSPORT_TIMEOUT_MS: z.string().default('60000').transform(Number).pipe(z.number().int().min(100)),
     STELLAR_NETWORK_PASSPHRASE: z.string().default(Networks.TESTNET),
     MARKET_CORE_CONTRACT_ID: optionalContract,
     TREASURY_CONTRACT_ID: optionalContract,
@@ -364,17 +366,30 @@ export const envObjectSchema = z
     CHAIN_EXECUTION_MODE: z.enum(['dry-run', 'live']).default('dry-run'),
     // Admin mutations (#453): warn logs a missing Idempotency-Key, require answers 400 IDEMPOTENCY_KEY_REQUIRED.
     ADMIN_IDEMPOTENCY_MODE: z.enum(['warn', 'require']).default('warn'),
+    // Max distance of a price-market threshold from Reflector spot, in bps of spot (#449).
+    PRICE_THRESHOLD_BAND_BPS: z.coerce.number().int().min(100).max(100_000).default(5000),
     AGENT_SECRET_KEY: optionalString,
     // Optional per-scope identities. When unset, the shared agent remains the
     // safe backwards-compatible fallback.
     AGENT_MAKER_SECRET_KEY: optionalString,
     AGENT_TRADER_SECRET_KEY: optionalString,
+    /** Comma-separated retired G... agent public keys still accepted as ours for historical indexing. */
+    AGENT_PREVIOUS_PUBLIC_KEYS: z.string().default('').transform((v, ctx) => {
+      const keys = v.split(',').map((key) => key.trim()).filter(Boolean);
+      if (keys.some((key) => !StrKey.isValidEd25519PublicKey(key))) {
+        ctx.addIssue({ code: 'custom', message: 'must be a comma-separated list of valid Stellar G... public keys' });
+        return z.NEVER;
+      }
+      return keys;
+    }),
 
     // ── Source-account sequencing (#36) ───────────────────────────────────
     // Live writes take a fenced per-account lock in Redis before allocating a
     // sequence number. The TTL must cover simulate + sign + sendTransaction.
     SEQ_LOCK_TTL_MS: z.string().default('45000').transform(Number).pipe(z.number().int().min(1000)),
     SEQ_LOCK_HEARTBEAT_MS: z.string().default('15000').transform(Number).pipe(z.number().int().min(1000)),
+    /** Maximum duration (ms) a writer may keep renewing a source-account lock (#409). */
+    SEQ_LOCK_MAX_HOLD_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(1000)),
     SEQ_LOCK_WAIT_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(0)),
 
     // ── Write retry policy (#40) ──────────────────────────────────────────
@@ -445,6 +460,8 @@ export const envObjectSchema = z
     // Shape: { "trade": [{ "windowSeconds": 3600, "budget": "25000000" }] }.
     FEE_SPEND_BUDGETS_JSON: optionalString,
     FEE_SPEND_ENFORCE: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+    /** Alert threshold (0..1) for failed-transaction fee spend vs op-class budget (#503). */
+    FEE_FAILED_SPEND_ALERT_RATIO: z.string().default('0.5').transform(Number).pipe(z.number().min(0).max(1)),
     FEE_STATS_CACHE_MS: z.string().default('10000').transform(Number).pipe(z.number().int().positive()),
     FEE_STATS_MAX_AGE_MS: z.string().default('60000').transform(Number).pipe(z.number().int().positive()),
 
@@ -556,6 +573,9 @@ export const envObjectSchema = z
     // Recovery worker interval; it resolves non-terminal chain_transactions.
     OUTBOX_POLL_MS: z.string().default('5000').transform(Number)
       .pipe(z.number().int().min(250)),
+    // TTL in milliseconds for the fenced Postgres outbox recovery lease (#389).
+    OUTBOX_RECOVERY_LEASE_TTL_MS: z.string().default('30000').transform(Number)
+      .pipe(z.number().int().min(5000)),
     // How long a live write waits inline for confirmation before returning
     // CHAIN_PENDING and leaving resolution to the worker.
     OUTBOX_INLINE_WAIT_MS: z.string().default('30000').transform(Number)
@@ -599,7 +619,8 @@ export const envObjectSchema = z
     HEALTH_BALANCE_MIN_RUNWAY_HOURS: z.string().default('24').transform(Number).pipe(z.number().min(0)),
     HEALTH_BALANCE_TTL_MS: z.string().default('60000').transform(Number).pipe(z.number().int().min(0)),
     // Time /readyz reports "draining" before the HTTP server stops accepting.
-    SHUTDOWN_DRAIN_MS: z.string().default('5000').transform(Number),
+    SHUTDOWN_DRAIN_MS: z.string().default('5000').transform(Number)
+      .pipe(z.number().int().min(0).max(86_400_000)),
 
     // ── Cron run history retention (#336) ─────────────────────────────────
     CRON_RUNS_RETENTION_DAYS: z.string().default('14').transform(Number).pipe(z.number().int().min(1)),
@@ -629,6 +650,9 @@ export const envObjectSchema = z
     // Forecasting LLM calls per trader cycle (samples included).
     FORECAST_MAX_LLM_CALLS_PER_CYCLE: z.string().default('10').transform(Number)
       .pipe(z.number().int().min(0).max(500)),
+    // Largest share of the ensemble the LLM may take on a Reflector price market (#458).
+    FORECAST_PRICE_LLM_MAX_WEIGHT: z.string().default('0.25').transform(Number)
+      .pipe(z.number().min(0.01).max(0.9)),
     // A forecast is reused while the market and its relevant signals are unchanged.
     FORECAST_CACHE_TTL_HOURS: z.string().default('6').transform(Number)
       .pipe(z.number().positive().max(72)),
@@ -726,6 +750,12 @@ export const envObjectSchema = z
     REPORTS_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
     REPORT_CRON: z.string().default('10 0 * * *'),
     REPORT_MODE: z.enum(['dry-run', 'live']).default('dry-run'),
+    REPORT_LEASE_TTL_MS: z.coerce.number().int().positive().default(900_000),
+    EXTERNAL_FILL_ATTRIBUTION_ENABLED: z
+      .enum(['true', 'false'])
+      .default('true')
+      .transform((v) => v === 'true'),
+    EXTERNAL_FILL_GRACE_LEDGERS: z.coerce.number().int().min(0).default(12),
     // Tolerance in 7-decimal base units before a NAV reconciliation diff forces best_effort (#299).
     REPORT_NAV_TOLERANCE_RAW: z.string().regex(/^\d+$/, 'must be a non-negative integer').default('0'),
     // On-chain treasury accounting cache TTL and max ledger skew across parallel views (#299).
@@ -758,8 +788,10 @@ export const envObjectSchema = z
     PUBLIC_PORTFOLIO_DELAY_SECONDS: z.string().default('3600').transform(Number).pipe(z.number().int().min(0)),
     /** How long a PENDING buy with no outbox row yet still counts as in flight (#455). */
     TRADER_INFLIGHT_GRACE_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(0)),
-    /** Per-market analysis deadline in milliseconds. */
+    /** Per-market analysis deadline in milliseconds, measured from when that market's analysis starts. */
     TRADER_MARKET_DEADLINE_MS: z.string().default('30000').transform(Number).pipe(z.number().int().positive()),
+    /** Total scan budget in milliseconds for Step 4 of a trader cycle (#397). */
+    TRADER_SCAN_BUDGET_MS: z.string().default('300000').transform(Number).pipe(z.number().int().positive()),
     // ── Market-core TWAP and breakers (#292) ──────────────────────────────
     /** Window for the manipulation-resistant YES-price TWAP used by risk decisions. */
     TWAP_WINDOW_SECS: z.string().default('300').transform(Number).pipe(z.number().int().min(30).max(3600)),
@@ -796,6 +828,11 @@ export const envObjectSchema = z
     // A source is re-fetched once its last successful fetch is older than this.
     SIGNAL_REFRESH_MINUTES: z.string().default('15').transform(Number)
       .pipe(z.number().int().min(1).max(24 * 60)),
+    // Single-flight refresh and failure backoff (#470).
+    SIGNAL_REFRESH_LEASE_MS: z.string().default('30000').transform(Number).pipe(z.number().int().min(1000)),
+    SIGNAL_REFRESH_WAIT_MS: z.string().default('10000').transform(Number).pipe(z.number().int().min(0)),
+    SIGNAL_BACKOFF_BASE_MS: z.string().default('60000').transform(Number).pipe(z.number().int().min(1000)),
+    SIGNAL_BACKOFF_MAX_MS: z.string().default('3600000').transform(Number).pipe(z.number().int().min(1000)),
     // Raw provider payloads are deleted after this many days.
     SIGNAL_RAW_RETENTION_DAYS: z.string().default('7').transform(Number)
       .pipe(z.number().int().min(1).max(365)),
@@ -905,11 +942,17 @@ export const envObjectSchema = z
       .pipe(z.number().min(0).max(1)),
     RISK_MAX_DURATION_MS: z.string().default('10000').transform(Number)
       .pipe(z.number().int().positive()),
-    // Expected-shortfall gate (bps of bankroll); off by default. Exported by the
-    // service, not yet enforced by any caller.
+    // Portfolio risk gate on trader orders (#483), in bps of treasury capital;
+    // off by default. The snapshot must be younger than the max age.
     RISK_GATE_ENABLED: boolDefault('false'),
     RISK_MAX_ES_BPS: z.string().default('500').transform(Number)
       .pipe(z.number().int().min(0).max(10_000)),
+    RISK_MAX_WORST_CASE_BPS: z.string().default('2000').transform(Number)
+      .pipe(z.number().int().min(0).max(10_000)),
+    RISK_MAX_VAR99_BPS: z.string().default('800').transform(Number)
+      .pipe(z.number().int().min(0).max(10_000)),
+    RISK_SNAPSHOT_MAX_AGE_MS: z.string().default('1800000').transform(Number)
+      .pipe(z.number().int().min(900_001)),
 
     // ── Market lifecycle reconciler (Issue #83) ───────────────────────────
     RECONCILE_ENABLED: z.enum(['true', 'false']).default('true').transform((v) => v === 'true'),
@@ -1358,6 +1401,29 @@ export const envSchema = envObjectSchema
     }
     if (env.FEE_SPEND_ENFORCE && !env.FEE_SPEND_BUDGETS_JSON) {
       ctx.addIssue({ code: 'custom', path: ['FEE_SPEND_BUDGETS_JSON'], message: 'is required when FEE_SPEND_ENFORCE=true' });
+    }
+    if (env.TRADER_SCAN_BUDGET_MS >= env.CYCLE_DEADLINE_MS) {
+      ctx.addIssue({ code: 'custom', path: ['TRADER_SCAN_BUDGET_MS'], message: 'must be less than CYCLE_DEADLINE_MS' });
+    }
+    if (env.TRADER_SCAN_BUDGET_MS < env.TRADER_MARKET_DEADLINE_MS) {
+      ctx.addIssue({ code: 'custom', path: ['TRADER_SCAN_BUDGET_MS'], message: 'must be >= TRADER_MARKET_DEADLINE_MS' });
+    }
+    if (env.STELLAR_RPC_TRANSPORT_TIMEOUT_MS <= env.TIMEOUT_RPC_WRITE_MS) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['STELLAR_RPC_TRANSPORT_TIMEOUT_MS'],
+        message: 'must exceed TIMEOUT_RPC_WRITE_MS so per-dependency withTimeout fires first',
+      });
+    }
+    if (
+      env.SEQ_LOCK_MAX_HOLD_MS <= env.TIMEOUT_RPC_WRITE_MS + env.TIMEOUT_RPC_READ_MS ||
+      env.SEQ_LOCK_MAX_HOLD_MS <= env.SEQ_LOCK_HEARTBEAT_MS
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['SEQ_LOCK_MAX_HOLD_MS'],
+        message: 'must exceed TIMEOUT_RPC_WRITE_MS + TIMEOUT_RPC_READ_MS and SEQ_LOCK_HEARTBEAT_MS',
+      });
     }
   });
 

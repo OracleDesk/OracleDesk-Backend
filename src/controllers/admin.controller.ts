@@ -611,3 +611,51 @@ export async function abandonChainTransaction(req: Request, res: Response): Prom
   const id = outboxId(req);
   sendSuccess(res, await abandon(id, actor(req), outboxReason(req)));
 }
+
+// ─── LLM Canary admin endpoints (#398) ────────────────────────────────────────
+
+export async function getLlmCanary(req: Request, res: Response): Promise<void> {
+  const { getCanaryAdminView } = await import('../services/llm-canary.service');
+  const canaryView = await getCanaryAdminView();
+  sendSuccess(res, canaryView);
+}
+
+export async function setLlmModelDemotion(req: Request, res: Response): Promise<void> {
+  const parsed = z.object({
+    task: z.string().min(1),
+    provider: z.enum(['anthropic', 'gemini', 'openai']),
+    model: z.string().min(1),
+    active: z.boolean(),
+    reason: z.string().optional(),
+    ttlHours: z.number().int().min(1).max(720).optional(),
+  }).safeParse(req.body);
+
+  if (!parsed.success) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Invalid demotion input', parsed.error.flatten().fieldErrors as any);
+  }
+
+  const { setAdminModelDemotion, syncActiveDemotions } = await import('../services/llm-canary.service');
+  const result = await setAdminModelDemotion(parsed.data);
+  await syncActiveDemotions();
+  sendSuccess(res, result);
+}
+
+/** Foreign publications of a known trace hash; ack is recorded in the admin audit middleware. */
+export async function listForeignTraceCopies(req: Request, res: Response): Promise<void> {
+  const { page, limit, skip } = parsePagination(req.query as any);
+  const [rows, total] = await Promise.all([
+    prisma.foreignTraceCopy.findMany({ orderBy: { createdAt: 'desc' }, skip, take: limit }),
+    prisma.foreignTraceCopy.count(),
+  ]);
+  sendSuccess(res, rows, 200, buildPaginationMeta(page, limit, total) as any);
+}
+
+export async function acknowledgeForeignTraceCopy(req: Request, res: Response): Promise<void> {
+  const id = String(req.params.id);
+  const row = await prisma.foreignTraceCopy.findUnique({ where: { id } });
+  if (!row) throw new AppError(404, 'FOREIGN_COPY_NOT_FOUND', 'Foreign trace copy alert not found');
+  const updated = row.ackAt ? row : await prisma.foreignTraceCopy.update({
+    where: { id }, data: { ackAt: new Date(), ackBy: actor(req) },
+  });
+  sendSuccess(res, updated);
+}

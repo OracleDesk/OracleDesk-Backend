@@ -19,6 +19,7 @@
  *   never hand-written XDR decoding.
  */
 import { anchorRefs } from './pin-ledger.service';
+import { isOurAgent } from './agent-identity.service';
 import { rpc, xdr } from '@stellar/stellar-sdk';
 import type { Spec } from '@stellar/stellar-sdk/contract';
 import { Prisma } from '@prisma/client';
@@ -32,8 +33,10 @@ import { disabledEventProjections } from './stellar/spec-compat';
 import { requestSpecCheck } from './stellar/spec-monitor';
 import { printable } from './chain.service';
 import { priceYesBps } from '../generated/fpmm';
+import type { Market as OnChainMarket } from '../generated/market-core';
 import { withTimeout, deadline } from '../lib/resilience';
 import { applyMarketFinality } from './market-finality';
+import { writeAgentLog } from '../lib/agent-log';
 import { notifyUser } from '../lib/socket-auth';
 
 export type EventSource = Pick<rpc.Server, 'getEvents' | 'getHealth'>;
@@ -161,6 +164,11 @@ const outcomeTag = (o: unknown): 'Yes' | 'No' | null =>
 async function applySideEffects(event: DecodedEvent): Promise<void> {
   const p = event.params;
 
+  // Unexpected admin actions pause the agents; a failure never stops indexing.
+  await import('./admin-watch/watcher')
+    .then((m) => m.evaluateAdminEvent(event))
+    .catch((err) => logger.error({ err, eventId: event.id }, 'Indexer: admin watch failed'));
+
   // ── Pre-step: Event-driven cache invalidation (Issue #98) ──
   try {
     const { getChainCache } = await import('./chain.service');
@@ -233,6 +241,16 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
     logger.warn({ err, eventId: event.id }, 'Indexer: chain cache invalidation failed');
   }
 
+  if (event.contractName === 'marketCore' && (event.eventName === 'LpFeesClaimed' || event.eventName === 'FeesSweptTo')) {
+    try {
+      const fees = await import('./market-fees.service');
+      if (event.eventName === 'LpFeesClaimed') await fees.applyLpFeesClaimed(event);
+      else await fees.recordFeeSweep(event);
+    } catch (err) {
+      logger.error({ err, eventId: event.id }, 'Indexer: fee projection failed');
+    }
+  }
+
   if (event.contractName === 'marketCore') {
     if (['MarketCreated', 'Trade', 'Redeemed', 'MarketResolved'].includes(event.eventName)) {
       try {
@@ -272,7 +290,18 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
     const outcome = outcomeTag(p.outcome); // null: the market was voided
     const market = await prisma.market.findUnique({ where: { onChainMarketId }, select: { id: true } });
     if (!market) return;
-    await applyMarketFinality(market.id, outcome, new Date(event.ledgerClosedAt), event.ledger);
+    const result = await applyMarketFinality(market.id, outcome, new Date(event.ledgerClosedAt), event.ledger, 'EVENT');
+    if (result === 'CONFLICT') {
+      // The event contradicts a reconciler repair; nothing was changed. Never pick a side silently.
+      logger.error({ marketId: market.id, ledger: event.ledger }, 'FINALITY_OUTCOME_CONFLICT');
+      await writeAgentLog({
+        agentType: 'MARKET_MAKER',
+        level: 'ERROR',
+        action: 'FINALITY_OUTCOME_CONFLICT',
+        marketId: market.id,
+        data: { ledger: event.ledger, eventOutcome: outcome },
+      }).catch(() => undefined);
+    }
     return;
   }
 
@@ -307,6 +336,7 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
         : Buffer.from(p.trace_hash).toString('hex');
     const onChainTraceId = BigInt(p.trace_id);
     const onChainMarketId = BigInt(p.market_id);
+    const agent = String(p.agent ?? '');
     const trace = await prisma.reasoningTrace.findFirst({
       where: {
         traceHash,
@@ -314,6 +344,17 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
       },
       select: { id: true, marketId: true, onChainTraceId: true },
     });
+    if (trace && !isOurAgent(agent)) {
+      await prisma.foreignTraceCopy.upsert({
+        where: { id: event.id },
+        create: {
+          id: event.id, traceId: trace.id, onChainTraceId, onChainMarketId, agent,
+          traceHash, ledger: event.ledger, txHash: event.txHash,
+        },
+        update: {},
+      });
+      return;
+    }
     if (trace && (trace.onChainTraceId === null || trace.onChainTraceId === onChainTraceId)) {
       // The event's trace_hash equals our stored traceHash, which is exactly
       // what verification means for our own traces (#131). RPC reports a
@@ -327,13 +368,14 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
           where: { id: trace.id },
           data: {
             onChainTraceId,
+            ...publicationFacts(p),
             publishTxHash: event.txHash,
             ...(innerTxHash && innerTxHash !== event.txHash ? { publishInnerTxHash: innerTxHash } : {}),
             verified: true,
           },
         });
       } else {
-        await prisma.reasoningTrace.update({ where: { id: trace.id }, data: { verified: true } });
+        await prisma.reasoningTrace.update({ where: { id: trace.id }, data: { verified: true, ...publicationFacts(p) } });
       }
       await prisma.tracePublication.updateMany({
         where: { traceId: trace.id, status: { in: ['AWAITING_MARKET', 'READY', 'SUBMITTED'] } },
@@ -341,18 +383,66 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
       });
       await anchorRefs('TRACE', trace.id, `trace:${onChainTraceId.toString()}`);
       const exit = trace.onChainTraceId === null
-        ? await prisma.positionExit.findUnique({ where: { traceId: trace.id }, select: { positionId: true, reason: true, context: true } })
+        ? await prisma.positionExit.findUnique({
+            where: { traceId: trace.id },
+            select: { positionId: true, reason: true, context: true, status: true, sharesSoldRaw: true },
+          })
         : null;
       const entryTraceId = (exit?.context as { entryTraceId?: string | null } | null)?.entryTraceId;
-      if (exit && entryTraceId) {
-        const followers = await prisma.copyTrade.findMany({ where: { traceId: entryTraceId, status: 'CONFIRMED' }, select: { userId: true } });
-        for (const follower of followers) {
-          notifyUser(follower.userId, 'POSITION_EXITED', {
-            exitTraceId: trace.id,
-            positionId: exit.positionId,
+      if (exit?.status === 'CONFIRMED' && entryTraceId) {
+        const followers = await prisma.copyTrade.findMany({
+          where: {
+            traceId: entryTraceId,
             marketId: trace.marketId,
-            reason: exit.reason,
-          });
+            status: 'EXECUTED',
+            sharesRaw: { not: null },
+          },
+          select: { id: true, userId: true, followerWallet: true, direction: true, sharesRaw: true },
+        });
+        const market = await prisma.market.findUnique({
+          where: { id: trace.marketId },
+          select: { onChainMarketId: true },
+        });
+        if (market?.onChainMarketId == null) {
+          logger.warn({ traceId: trace.id, marketId: trace.marketId }, 'Copy-exit transaction skipped: market is not on-chain');
+          return;
+        }
+
+        let onChainMarket: OnChainMarket;
+        try {
+          const chain = await import('./chain.service');
+          onChainMarket = await chain.getOnChainMarket(market.onChainMarketId);
+        } catch (err) {
+          logger.error({ err, traceId: trace.id, marketId: trace.marketId }, 'Could not quote follower copy exits');
+          return;
+        }
+        const { planExit, EXIT_SLIPPAGE_BPS } = await import('./exit.service');
+        for (const follower of followers) {
+          try {
+            const shares = BigInt(follower.sharesRaw ?? '0');
+            if (shares <= 0n) continue;
+            const plan = planExit(onChainMarket, follower.direction, shares, EXIT_SLIPPAGE_BPS, shares);
+            notifyUser(follower.userId, 'POSITION_EXITED', {
+              exitTraceId: trace.id,
+              positionId: exit.positionId,
+              marketId: trace.marketId,
+              reason: exit.reason,
+              copyTradeId: follower.id,
+              transactionPayload: {
+                contractId: CONTRACTS.marketCore,
+                method: 'sell',
+                onChainMarketId: market.onChainMarketId.toString(),
+                outcome: follower.direction === 'YES' ? 'Yes' : 'No',
+                sharesToSellRaw: plan.sharesTarget.toString(),
+                collateralOutRaw: plan.collateralOut.toString(),
+                maxSharesInRaw: plan.maxSharesIn.toString(),
+                userWallet: follower.followerWallet,
+              },
+              instructions: 'Review and sign market_core.sell in the follower wallet. This quote may change before submission.',
+            });
+          } catch (err) {
+            logger.error({ err, copyTradeId: follower.id, traceId: trace.id }, 'Could not build follower copy-exit transaction');
+          }
         }
       }
     }
@@ -389,18 +479,34 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
     });
 
     const effectiveDate = new Date(Number(effectiveFrom) * 1000);
-    // Select affected traces by ReasoningTrace.agentWallet, falling back to latest TraceAudit.agent where null
-    const directTraces = await prisma.reasoningTrace.findMany({
+    // The registry compares published_at with effective_from, so select by the
+    // on-chain facts, in raw ledger seconds (#459).
+    const published = await prisma.reasoningTrace.findMany({
       where: {
         onChainTraceId: { not: null },
-        agentWallet: agent,
-        createdAt: { gte: effectiveDate },
+        publisherAgent: agent,
+        publishedAtTs: { gte: effectiveFrom },
       },
       select: { onChainTraceId: true },
     });
+    // Traces linked before those columns existed still select by createdAt, then
+    // ReasoningTrace.agentWallet, falling back to latest TraceAudit.agent where null.
+    const directTraces = [
+      ...published,
+      ...(await prisma.reasoningTrace.findMany({
+        where: {
+          onChainTraceId: { not: null },
+          publishedAtTs: null,
+          agentWallet: agent,
+          createdAt: { gte: effectiveDate },
+        },
+        select: { onChainTraceId: true },
+      })),
+    ];
     const nullWalletTraces = await prisma.reasoningTrace.findMany({
       where: {
         onChainTraceId: { not: null },
+        publishedAtTs: null,
         agentWallet: null,
         createdAt: { gte: effectiveDate },
       },
@@ -430,6 +536,15 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
     }
     return;
   }
+}
+
+/** The on-chain publication facts carried by TracePublished (#459). */
+export function publicationFacts(p: Record<string, any>): { publisherAgent?: string; publishedAtTs?: bigint; publishedAt?: Date } {
+  const ts = p.published_at == null ? null : BigInt(String(p.published_at));
+  return {
+    ...(p.agent != null ? { publisherAgent: String(p.agent) } : {}),
+    ...(ts !== null ? { publishedAtTs: ts, publishedAt: new Date(Number(ts) * 1000) } : {}),
+  };
 }
 
 export interface PublicEvent {
@@ -486,6 +601,7 @@ export async function publicEventFor(event: DecodedEvent): Promise<PublicEvent |
     const traceHash =
       typeof p.trace_hash === 'string' ? p.trace_hash : Buffer.from(p.trace_hash).toString('hex');
     const onChainMarketId = BigInt(p.market_id);
+    if (!isOurAgent(String(p.agent ?? ''))) return null;
     const trace = await prisma.reasoningTrace.findFirst({
       where: { traceHash, market: { onChainMarketId } },
       select: { id: true },
@@ -499,7 +615,6 @@ export async function publicEventFor(event: DecodedEvent): Promise<PublicEvent |
         traceId: trace?.id ?? null,
         agent: p.agent,
         action: p.action,
-        ipfsCid: p.ipfs_cid,
         traceHash,
         txHash: event.txHash,
         ledger: event.ledger,
@@ -780,6 +895,14 @@ export async function backfillEvents(
       .catch((err) =>
         logger.warn({ err: err instanceof Error ? err.message : err }, 'Indexer: dirty wallet PnL repair failed'),
       );
+    // Attribute treasury Trade events from external runtimes (#392)
+    if (config.EXTERNAL_FILL_ATTRIBUTION_ENABLED) {
+      await import('./external-fills.service')
+        .then((m) => m.attributeTreasuryTrades({ limit: 200, graceLedgers: config.EXTERNAL_FILL_GRACE_LEDGERS }))
+        .catch((err) =>
+          logger.warn({ err: err instanceof Error ? err.message : err }, 'Indexer: external treasury fill attribution failed'),
+        );
+    }
     // Also covers rows left unpublished by an earlier outage, not just this run's.
     await publishPending(deps.emit).catch((err) =>
       logger.warn({ err: err instanceof Error ? err.message : err }, 'Indexer: publish pass failed'),

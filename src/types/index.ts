@@ -106,6 +106,7 @@ export interface ProbabilityEstimate {
  * can anchor on the number it is supposed to disagree with.
  */
 export interface ForecastInput {
+  signal?: AbortSignal;
   marketId: string;
   question: string;
   category: MarketCategory | string;
@@ -114,6 +115,16 @@ export interface ForecastInput {
   /** The pinned question document, only after its hash verified; fields whitelisted. */
   questionDoc: Record<string, unknown> | null;
   signals: Array<{ id?: string; source: string; title: string; publishedAt: string; url?: string | null }>;
+  /** The market's Reflector price spec, when it resolves from the feed (#458). */
+  priceSpec?: {
+    kind: 'price' | 'price_scaled';
+    reflector: string;
+    asset: { kind: 'stellar'; address: string } | { kind: 'other'; symbol: string };
+    threshold: string;
+    thresholdDecimals?: number;
+    direction: 'Above' | 'AtOrAbove' | 'Below' | 'AtOrBelow';
+    maxStaleness: number;
+  };
   now: Date;
 }
 
@@ -253,6 +264,8 @@ export interface PortfolioSummary {
   /** Spendable treasury cash (`min(liquid - queueReserved, dailyHeadroom)` or `available_capital`); null when unread. */
   availableCapital: number | null;
   openPositions: number;
+  externalDeployedCapital?: number;
+  externalOpenPositions?: number;
   totalPnl: number;
   dailyPnl: number;
   builderFeesEarned: number;
@@ -287,8 +300,8 @@ export interface CorrelationPair {
 export interface CorrelationCheckResult {
   hasCorrelatedPositions: boolean;
   correlatedPairs: CorrelationPair[];
-  adjustedPositionSize: number;
-  totalCorrelatedExposure: number;
+  adjustedPositionSize: bigint;
+  totalCorrelatedExposure: bigint;
   /** 'snapshot' when at least one pair used a stored snapshot, otherwise 'matrix'. */
   method?: 'snapshot' | 'matrix';
   snapshotId?: string | null;
@@ -331,16 +344,4 @@ export interface SubscriptionAccess {
   hasAccess: boolean;
   accessType: 'FREE_PREVIEW' | 'PER_TRACE' | 'DAILY_PASS' | 'NO_ACCESS';
   expiresAt?: Date;
-}
-
-// ─── Jod types ───
-export interface JobRecord {
-  status: JobStatus;
-  startedAt: Date;
-  completedAt?: Date;
-  marketId?: string;
-  onChainMarketId?: string | null;
-  question?: string;
-  category?: MarketCategory;
-  error?: string;
 }

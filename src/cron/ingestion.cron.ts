@@ -31,7 +31,7 @@ export function startIngestionCron(): void {
         logger.warn({ err: (err as Error)?.message?.slice(0, 200) }, 'Ingestion cron: attempt reconciliation failed'));
     }
     return { outcome: 'SUCCESS', counters: { created: result ? 1 : 0 } };
-  });
+  }, { clusterLock: true });
 
   // Saga resume sweep (#242): every minute, advance generation runs whose
   // backoff has elapsed. Selection and claiming run under a short advisory

@@ -1,3 +1,4 @@
+import { resyncRequired } from './lib/socket-payloads';
 import http from 'http';
 import { Server } from 'socket.io';
 import { Keypair } from '@stellar/stellar-sdk';
@@ -15,6 +16,7 @@ import { startReconcileCron } from './cron/reconcile.cron';
 import { startMoneyAuditCron } from './cron/money-audit.cron';
 import { startPriceResolutionCron } from './cron/price-resolution.cron';
 import { startLlmCanaryCron } from './cron/llm-canary.cron';
+import { syncActiveDemotions } from './services/llm-canary.service';
 import { bootstrapAdminRbac, isAdminToken } from './middlewares/auth.middleware';
 import { startTraceAuditCron } from './cron/trace-audit.cron';
 import { startTracePublicationCron } from './cron/trace-publication.cron';
@@ -41,7 +43,12 @@ import {
   recordSocketRejection,
 } from './lib/socket-limits';
 import { SocketThrottle, attachSlowConsumerGuard } from './lib/socket-throttle';
-import { createSocketStreamAdapter, startSocketStreamMonitor, type SocketStreamMonitor } from './lib/socket-stream';
+import {
+  createEmitOnlyServer,
+  createSocketStreamAdapter,
+  startSocketStreamMonitor,
+  type SocketStreamMonitor,
+} from './lib/socket-stream';
 import { planForRole, startProbeServer } from './lib/process-role';
 
 let stopEventListener: (() => void) | null = null;
@@ -51,7 +58,7 @@ let throttle: SocketThrottle | null = null;
 let stopSlowGuard: (() => void) | null = null;
 let stopStreamMonitor: (() => void) | null = null;
 let closeStreamAdapter: (() => Promise<void>) | null = null;
-let stopOutboxWorker: (() => void) | null = null;
+let stopOutboxWorker: (() => Promise<void>) | null = null;
 let stopOpsAlerts: (() => void) | null = null;
 
 const rejectionLogState = new Map<string, { count: number; lastLog: number }>();
@@ -121,12 +128,17 @@ async function bootstrap(): Promise<void> {
   // (locks, queues) shares this Redis. Warn on a policy that evicts them.
   await checkRedisPolicy();
 
+  // #398: Sync LLM model demotions on every boot across all process roles.
+  void syncActiveDemotions().catch((err) =>
+    logger.warn({ err: err instanceof Error ? err.message : err }, 'Failed to sync LLM demotions on boot'),
+  );
+
   // Initialise the cached agent sequence before any live write can race (#36).
   if (rolePlan.startSequenceSync && config.CHAIN_EXECUTION_MODE === 'live' && config.AGENT_SECRET_KEY) {
     try {
-      const { syncSequence } = await import('./services/stellar/sequence');
+      const { initSequenceIfAbsent } = await import('./services/stellar/sequence');
       const agent = Keypair.fromSecret(config.AGENT_SECRET_KEY).publicKey();
-      const sequence = await syncSequence(agent);
+      const sequence = await initSequenceIfAbsent(agent);
       logger.info({ agent, sequence: sequence.toString() }, 'Agent sequence cache initialised');
     } catch (err) {
       logger.warn({ err: err instanceof Error ? err.message : err }, 'Could not initialise the agent sequence cache; live writes will resync on first use');
@@ -145,7 +157,7 @@ async function bootstrap(): Promise<void> {
 
   // 1c. Transaction outbox recovery (#35): resolve whatever a previous process
   // left in flight before the indexer and crons start issuing new writes, then
-  // keep recovering on an interval (one instance at a time via a Redis lock).
+  // keep recovering on an interval (one instance at a time via a fenced Postgres lease).
   if (rolePlan.startOutbox) {
     stopOutboxWorker = startOutboxWorker();
     // Channel balances feed the pool's healthy flags and the channels probe
@@ -243,10 +255,7 @@ async function bootstrap(): Promise<void> {
       io.adapter(streamAdapter.adapter);
       stopStreamMonitor = startSocketStreamMonitor(streamAdapter.monitor, {
         onResync: (snapshot) => {
-          activeIo.emit('RESYNC_REQUIRED', {
-            reason: 'STREAM_GAP',
-            offset: snapshot.offset,
-          });
+          activeIo.emit('RESYNC_REQUIRED', resyncRequired({ offset: snapshot.offset }));
         },
       });
     } else {
@@ -309,6 +318,13 @@ async function bootstrap(): Promise<void> {
     });
   }
 
+  // Worker and indexer roles serve no sockets but produce private events (#479).
+  if (!rolePlan.startHttpAndSockets && config.EVENT_BUS_ENABLED) {
+    const emitter = createEmitOnlyServer();
+    setRealtime(emitter.io);
+    closeStreamAdapter = emitter.close;
+  }
+
   // 3. Index Stellar events (resumes from the stored ledger cursor). The
   // indexer publishes to the bus; api pods fan out to connected sockets.
   if (rolePlan.startIndexer) {
@@ -357,29 +373,44 @@ async function bootstrap(): Promise<void> {
   onShutdown('stop-intake', 'event-listener', async () => { stopEventListener?.(); }, 2_000);
   onShutdown('stop-producers', 'crons', async () => { stopAllScheduledJobs(); }, 1_000);
   onShutdown('stop-producers', 'spec-monitor', async () => { stopSpecMonitor?.(); }, 1_000);
-  onShutdown('stop-producers', 'outbox-worker', async () => { stopOutboxWorker?.(); }, 3_000);
-  onShutdown('stop-producers', 'fanout', async () => { if (stopFanout) await stopFanout(); }, 5_000);
+  onShutdown('stop-producers', 'outbox-worker', async () => { await stopOutboxWorker?.(); }, 6_000);
+  onShutdown('stop-producers', 'fanout', async () => { if (stopFanout) await stopFanout(); }, 3_000);
   onShutdown('stop-producers', 'secret-refresh', async () => { stopSecretRefresh?.(); }, 1_000);
   onShutdown('stop-producers', 'ops-alerts', async () => { stopOpsAlerts?.(); }, 1_000);
   onShutdown('stop-producers', 'socket-stream-monitor', async () => { stopStreamMonitor?.(); }, 1_000);
+  onShutdown('settle-writes', 'agent-chain-writes', async () => {
+    const chain = await import('./services/chain.service');
+    await chain.waitForAgentWrites();
+  }, 8_000);
   onShutdown('release-leases', 'redis-waiters', async () => { await releaseAllWaiters(); }, 2_000);
   onShutdown('close-transports', 'socket-stream-adapter', async () => { if (closeStreamAdapter) await closeStreamAdapter(); }, 2_000);
-  onShutdown('close-transports', 'prisma', async () => { await prisma.$disconnect(); }, 5_000);
-  onShutdown('close-transports', 'redis', async () => { await closeRedis(); }, 3_000);
+  onShutdown('close-transports', 'http-server', async () => {
+    if (io) {
+      await new Promise<void>((resolve) => io!.close(() => resolve()));
+    } else if (probeServer?.listening) {
+      await new Promise<void>((resolve) => probeServer!.close(() => resolve()));
+    }
+  }, 3_000);
+  onShutdown('close-transports', 'prisma', async () => { await prisma.$disconnect(); }, 3_000);
+  onShutdown('close-transports', 'redis', async () => { await closeRedis(); }, 2_000);
 
   // ─── Graceful Shutdown ───
+  let shutdownStarted = false;
   const shutdown = async (signal: string) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
     logger.info({ signal }, 'Shutting down gracefully...');
-    // Force exit if shutdown (drain + close) takes too long
-    setTimeout(() => {
+    const drainMs = rolePlan.startHttpAndSockets ? config.SHUTDOWN_DRAIN_MS : 0;
+    const deadline = Date.now() + drainMs + 19_000;
+    const forceExit = setTimeout(() => {
       logger.error('Forced shutdown after timeout');
       process.exit(1);
-    }, 15_000);
-    // Report 503 from /readyz first so load balancers stop routing before the socket closes.
+    }, Math.max(1, deadline - Date.now()));
     health.startDraining();
-    await new Promise((resolve) => setTimeout(resolve, config.SHUTDOWN_DRAIN_MS));
     const { triggerShutdown } = await import('./lib/shutdown');
     triggerShutdown();
+    stopAllScheduledJobs();
+    if (drainMs > 0) await new Promise((resolve) => setTimeout(resolve, drainMs));
 
     if (throttle) {
       throttle.flush();
@@ -387,22 +418,12 @@ async function bootstrap(): Promise<void> {
     }
     if (stopSlowGuard) stopSlowGuard();
 
-    const report = await runShutdown(12_000);
+    const report = await runShutdown(Math.max(0, deadline - Date.now()));
     logger.info({ report }, 'shutdown-coordinator: completed');
 
-    if (io) {
-      io.close(() => {
-        logger.info('HTTP server closed');
-        process.exit(0);
-      });
-    } else if (probeServer) {
-      probeServer.close(() => {
-        logger.info('Probe server closed');
-        process.exit(0);
-      });
-    } else {
-      process.exit(0);
-    }
+    clearTimeout(forceExit);
+    logger.info('Server transports closed');
+    process.exit(0);
   };
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));

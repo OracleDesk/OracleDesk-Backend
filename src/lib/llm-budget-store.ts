@@ -44,13 +44,14 @@ import type Redis from 'ioredis';
 
 export type Provider = 'anthropic' | 'gemini' | 'openai';
 export type Priority = 'cron' | 'admin';
-export type PurposeClass = 'dispute' | 'admin' | 'generation' | 'forecast' | 'hedge' | 'other';
+export type PurposeClass = 'dispute' | 'admin' | 'generation' | 'forecast' | 'hedge' | 'canary' | 'other';
 export const PURPOSE_CLASSES: readonly PurposeClass[] = [
   'dispute',
   'admin',
   'generation',
   'forecast',
   'hedge',
+  'canary',
   'other',
 ];
 
@@ -69,6 +70,7 @@ export const DEFAULT_CLASS_POLICY: ClassPolicyMap = {
   generation: { guaranteePct: 20, capPct: 50, canBorrow: true, bucketReserve: 0 },
   forecast: { guaranteePct: 20, capPct: 50, canBorrow: true, bucketReserve: 0 },
   hedge: { guaranteePct: 5, capPct: 20, canBorrow: true, bucketReserve: 0 },
+  canary: { guaranteePct: 0, capPct: 10, canBorrow: false, bucketReserve: 0 },
   other: { guaranteePct: 0, capPct: 10, canBorrow: false, bucketReserve: 0 },
 };
 
@@ -185,6 +187,7 @@ export function resolveAcquirePolicy(p: AcquireParams): {
       generation: { guaranteePct: 0, capPct: cronCap, canBorrow: true, bucketReserve: 0 },
       forecast: { guaranteePct: 0, capPct: cronCap, canBorrow: true, bucketReserve: 0 },
       hedge: { guaranteePct: 0, capPct: cronCap, canBorrow: true, bucketReserve: 0 },
+      canary: { guaranteePct: 0, capPct: cronCap, canBorrow: true, bucketReserve: 0 },
       other: { guaranteePct: 0, capPct: cronCap, canBorrow: true, bucketReserve: 0 },
     };
   }
@@ -261,14 +264,14 @@ local function civil(sec)
   return string.format('%04d-%02d-%02d', y, m, d)
 end
 local function msToMidnight() return (86400 - (secs % 86400)) * 1000 end
-local CLASSES = {'dispute', 'admin', 'generation', 'forecast', 'hedge', 'other'}
+local CLASSES = {'dispute', 'admin', 'generation', 'forecast', 'hedge', 'canary', 'other'}
 `;
 
 /**
  * KEYS: [1] breaker, [2] bucket, [3] leases
  * ARGV: 1 leaseId, 2 purposeClass, 3 estimate, 4 rpm, 5 tokenBudget, 6 costBudgetMicros,
  *       7 leaseTtlMs, 8 probeTtlMs, 9 prefix, 10 canBorrow ('1'|'0'), 11 capPct,
- *       12 bucketThreshold, 13..18 guaranteePct for CLASSES[1..6]
+ *       12 bucketThreshold, 13..19 guaranteePct for CLASSES[1..7]
  * Returns {'OK', day, probe} or {reason, retryAfterMs, purposeClass?, budgetReason?}.
  */
 export const ACQUIRE_LUA = `${LUA_PRELUDE}
@@ -653,6 +656,7 @@ function emptyByClass(): Record<PurposeClass, ClassUsage> {
     generation: { tokens: 0, costMicros: 0, reserved: 0 },
     forecast: { tokens: 0, costMicros: 0, reserved: 0 },
     hedge: { tokens: 0, costMicros: 0, reserved: 0 },
+    canary: { tokens: 0, costMicros: 0, reserved: 0 },
     other: { tokens: 0, costMicros: 0, reserved: 0 },
   };
 }

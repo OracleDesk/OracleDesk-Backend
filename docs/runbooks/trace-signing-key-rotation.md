@@ -36,3 +36,20 @@ all channel account keys.
 If `TRACE_SIGNING_KEY` is suspected compromised, retire it immediately via
 `POST /api/v1/admin/chain/signing-keys/<compromisedPublicKeyHex>/retire`,
 register a replacement key, and re-run `POST /api/v1/admin/trace-audit/run`.
+
+## Trace Payload KEK Rotation (#537)
+
+`TRACE_KEKS` is a JSON object whose values are base64 encodings of exactly 32
+random bytes. `TRACE_KEK_ACTIVE` selects the key id used for new trace data
+keys. Keep every old id in `TRACE_KEKS` while any `trace_keys.kid` references
+it. To rotate, add the new KEK, deploy it to all readers, set it active, then
+run `npx tsx scripts/rewrap-trace-keys.ts --to-kid <new-kid> --dry-run` and
+review the count. Run again without `--dry-run`, verify no records retain the
+old kid, then remove the old KEK from deployment secrets. Rewrapping does not
+change the envelope ciphertext or on-chain hash; it only updates the wrapped
+data key. Never log or commit KEK material.
+
+Agent key rotations also require preserving retired public addresses in
+`AGENT_PREVIOUS_PUBLIC_KEYS` (comma-separated Stellar `G...` addresses) until
+all historical indexer/audit repair work is complete. This setting contains
+public keys only, never secret seeds.

@@ -56,7 +56,9 @@ app.use((req, res, next) => {
   const inbound = acceptInboundId(raw);
   const requestId = newId('req');
   res.setHeader('X-Request-Id', inbound ?? requestId);
-  const callerClass = req.user || req.headers.authorization ? 'interactive' : 'public';
+  // #412: every request starts as public. Only a verified credential raises the class
+  // (see promoteCallerClass); the Authorization header is never trusted for classification.
+  const callerClass = 'public' as const;
   runWithContext({ requestId, kind: 'http', clientRequestId: inbound, callerClass }, () => {
     res.locals.requestContext = currentContext();
     next();

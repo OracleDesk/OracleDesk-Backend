@@ -33,6 +33,7 @@ function makeCopyTrade(
     amountRaw: '200000000',
     status,
     txHash: null,
+    outerTxHash: null,
     failureCode: status === CopyTradeStatus.EXPIRED ? 'EXPIRED' : null,
     expiresAt: new Date('2026-10-19T13:30:00Z'),
     createdAt,
@@ -76,9 +77,14 @@ function makePrisma(rows: Map<string, any>) {
       updateMany: async ({ where, data }: any) => {
         const row = rows.get(where.id);
         if (!row || !where.status.in.includes(row.status)) return { count: 0 };
-        if (!where.OR.some((condition: any) =>
-          condition.txHash === null ? row.txHash === null : condition.txHash === row.txHash,
-        )) return { count: 0 };
+        if (!where.OR.some((condition: any) => {
+          if (condition.AND) return condition.AND.every((part: any) => row[Object.keys(part)[0]] === null);
+          const field = Object.keys(condition)[0];
+          const value = condition[field];
+          return value && typeof value === 'object' && 'in' in value
+            ? value.in.includes(row[field])
+            : row[field] === value;
+        })) return { count: 0 };
         Object.assign(row, data);
         return { count: 1 };
       },

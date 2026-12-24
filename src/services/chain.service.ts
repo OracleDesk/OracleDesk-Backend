@@ -24,11 +24,15 @@ import { logger } from '../lib/logger';
 import { agentClients, agentKeypair, agentSigner, signerFor, readClients } from './stellar/clients';
 import { ChainError, ChainPendingError, TransactionError, contractErrorName, ArchivedEntryError } from './stellar/errors';
 import { decodeChainError, isArchived, isContractError } from './stellar/error-decode';
+import { releaseSpend, settleLanded } from './stellar/fee-spend';
 import {
+  completeOutboxRow,
   parseReturnValue,
   prismaOutboxStore,
+  releaseBumpReservations,
   runCompletionHandler,
   type ChainTransactionRow,
+  type OutboxStatus,
   type OutboxStore,
 } from './stellar/outbox';
 import { SequenceLockLost, rebuildWithSequence, withSourceAccount } from './stellar/sequence';
@@ -60,6 +64,7 @@ import {
   recordChainWriteOutcome,
   type AgentScope,
 } from './agent-controls.service';
+import { acquireSharedAgentLease } from './stellar/shared-agent-lease';
 
 export { memoryChainCache };
 
@@ -159,6 +164,30 @@ export function setChainCache(cache: ChainCache | null): void {
 
 export function chainCacheStats() {
   return getChainCache().stats();
+}
+
+let activeAgentWrites = 0;
+const agentWriteWaiters = new Set<() => void>();
+
+function trackAgentWrite(): () => void {
+  activeAgentWrites++;
+  return () => {
+    activeAgentWrites--;
+    if (activeAgentWrites === 0) {
+      for (const resolve of agentWriteWaiters) resolve();
+      agentWriteWaiters.clear();
+    }
+  };
+}
+
+export async function waitForAgentWrites(): Promise<void> {
+  while (activeAgentWrites > 0) {
+    await new Promise<void>((resolve) => agentWriteWaiters.add(resolve));
+  }
+}
+
+export function activeAgentWriteCount(): number {
+  return activeAgentWrites;
 }
 
 /** Value from a simulated call, unwrapping contract `Result`s into ChainErrors. */
@@ -297,12 +326,36 @@ async function write<T>(
   signal?: AbortSignal,
   ref?: WriteRef,
 ): Promise<WriteResult<T>> {
+  const release = trackAgentWrite();
+  try {
+    return await writeImpl<T>(scope, opClass, contract, method, args, call, signal, ref);
+  } finally {
+    release();
+  }
+}
+
+async function writeImpl<T>(
+  scope: AgentScope,
+  opClass: OperationClass,
+  contract: WriteContract,
+  method: string,
+  args: Record<string, unknown>,
+  call: WriteCall,
+  signal?: AbortSignal,
+  ref?: WriteRef,
+): Promise<WriteResult<T>> {
   const seenVersion = await assertAgentActive(scope);
   try {
     const viaAgentAccount = config.CHAIN_EXECUTION_MODE === 'live' && getChannelPool().size === 0;
     const result = viaAgentAccount
       ? await liveWriteWithRetry<T>(scope, seenVersion, opClass, contract, method, args, call, signal, ref)
-      : await submitWrite<T>(scope, seenVersion, opClass, contract, method, args, call, signal, ref);
+      : config.CHAIN_EXECUTION_MODE === 'live'
+        ? await withSharedAgentLease(
+            signerFor(writeRole(scope, contract, method)).publicKey as string,
+            signal,
+            () => submitWrite<T>(scope, seenVersion, opClass, contract, method, args, call, signal, ref),
+          )
+        : await submitWrite<T>(scope, seenVersion, opClass, contract, method, args, call, signal, ref);
     await recordChainWriteOutcome(scope, true, null);
     return result;
   } catch (err) {
@@ -311,6 +364,20 @@ async function write<T>(
       await recordChainWriteOutcome(scope, false, err instanceof ChainError ? err.contractError : null);
     }
     throw err;
+  }
+}
+
+async function withSharedAgentLease<T>(
+  account: string,
+  signal: AbortSignal | undefined,
+  submit: () => Promise<T>,
+): Promise<T> {
+  const lease = await acquireSharedAgentLease(account, config.SEQ_LOCK_WAIT_MS, signal);
+  try {
+    lease.assertHeld();
+    return await submit();
+  } finally {
+    await lease.release();
   }
 }
 
@@ -536,6 +603,9 @@ async function submitWrite<T>(
 
   let sendRes: any;
   try {
+    if (signal?.aborted) {
+      throw new ChainError(`${method} cancelled before submission`, null, { method }, 'CHAIN_WRITE_CANCELLED');
+    }
     sendRes = await withTimeout(
       'rpc-write',
       async () => {
@@ -544,7 +614,6 @@ async function submitWrite<T>(
         }
         return (tx as any).send?.() ?? (tx as any).signAndSend?.();
       },
-      { signal },
     );
   } catch (err: any) {
     if (err instanceof TimeoutError || err?.code === 'UPSTREAM_TIMEOUT') {
@@ -693,8 +762,16 @@ async function attemptWrite<T>(
       async (ctx) => {
         let tx: AssembledTransaction<unknown>;
         try {
-          tx = await call({ fee: inclusionFee, timeoutInSeconds }, roleSigner);
-        } catch (err) {
+          tx = await withTimeout('rpc-write', () => call({ fee: inclusionFee, timeoutInSeconds }, roleSigner), {
+            signal: ctx.signal,
+          });
+        } catch (err: any) {
+          if (err instanceof TimeoutError || err?.code === 'UPSTREAM_TIMEOUT' || err instanceof SequenceLockLost) {
+            throw new ChainWriteFailure(
+              { class: 'TRANSIENT_RPC', txCode: null, opCode: null, contractError: null, txHash: null, submitted: false },
+              err,
+            );
+          }
           throw new ChainError(`${method} could not be built`, contractErrorName(contract, err), {
             method,
             cause: err instanceof Error ? err.message : String(err),
@@ -764,9 +841,14 @@ async function attemptWrite<T>(
         await crashPoint('after-signed');
 
         const sender = getTransactionSender();
+        let sendStarted = false;
         try {
           // Fence: a holder that lost its lock must never submit.
           ctx.assertHeld();
+          if (ctx.signal.aborted) {
+            throw new ChainError(`${method} cancelled before submission`, null, { method }, 'CHAIN_WRITE_CANCELLED');
+          }
+          sendStarted = true;
           const sendRes: any = await withTimeout(
             'rpc-write',
             async () => {
@@ -775,7 +857,6 @@ async function attemptWrite<T>(
               }
               return (tx as any).send?.();
             },
-            { signal },
           );
           outboxRow = await acceptSend(store, outboxRow, contract, txHash, sendRes);
           await crashPoint('after-send-accepted');
@@ -784,33 +865,40 @@ async function attemptWrite<T>(
           await crashPoint('after-advance');
           return { tx, simulated, txHash, sendRes, maxTime, minTime, minResourceFee };
         } catch (err: any) {
-          if (err instanceof SequenceLockLost) {
-            // Aborted before send: safe to retry on a fresh sequence.
-            await ctx.resync().catch(() => undefined);
+          if (err instanceof SequenceLockLost && !sendStarted) {
+            // Lock is gone and send did not start: never resync (#406, #409).
             throw new ChainWriteFailure(
               { class: 'TRANSIENT_RPC', txCode: null, opCode: null, contractError: null, txHash, submitted: false },
               err,
             );
           }
-          if (err instanceof TimeoutError || err?.code === 'UPSTREAM_TIMEOUT') {
+          if (
+            err instanceof TimeoutError ||
+            err?.code === 'UPSTREAM_TIMEOUT' ||
+            (err instanceof SequenceLockLost && sendStarted)
+          ) {
             await crashPoint('after-send-timeout');
-            // The submission may have been applied: re-read and never rebuild it.
-            await ctx.resync().catch(() => undefined);
+            // The submission may still be in the mempool: reserve the allocated sequence (#406).
+            await ctx.reserveAllocated().catch(() => undefined);
             throw new ChainWriteFailure(
               { class: 'UNKNOWN_OUTCOME', txCode: null, opCode: null, contractError: null, txHash, submitted: true },
               err,
             );
           }
           if (err instanceof ChainWriteFailure) {
-            if (err.failure.class === 'BAD_SEQUENCE' || err.failure.class === 'UNKNOWN_OUTCOME') {
-              await ctx.resync().catch(() => undefined);
+            if (err.failure.class === 'BAD_SEQUENCE') {
+              await ctx.resync('bad-sequence');
+            } else if (err.failure.class === 'UNKNOWN_OUTCOME') {
+              await ctx.reserveAllocated().catch(() => undefined);
             }
             throw err;
           }
           if (err instanceof ChainError) throw err;
           const failure = classifyFailure({ contract, err, send: extractSendResponse(err) });
-          if (failure.class === 'BAD_SEQUENCE' || failure.class === 'UNKNOWN_OUTCOME') {
-            await ctx.resync().catch(() => undefined);
+          if (failure.class === 'BAD_SEQUENCE') {
+            await ctx.resync('bad-sequence');
+          } else if (failure.class === 'UNKNOWN_OUTCOME') {
+            await ctx.reserveAllocated().catch(() => undefined);
           }
           throw new ChainWriteFailure({ ...failure, txHash: failure.txHash ?? txHash }, err);
         }
@@ -858,18 +946,47 @@ async function attemptWrite<T>(
     const ambiguous =
       (err instanceof ChainWriteFailure && err.failure.submitted) || err instanceof ChainPendingError || err instanceof ExpiredError;
     if (!ambiguous && outboxRow) {
-      await store
-        .transition((outboxRow as ChainTransactionRow).id, ['BUILT', 'SIGNED'], 'FAILED', {
-          error: err instanceof Error ? err.message : String(err),
-          handledAt: new Date(),
-        })
-        .catch(() => undefined);
+      await finishFailedRow(store, outboxRow as ChainTransactionRow, ['BUILT', 'SIGNED'], 'FAILED', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
     throw err;
   }
 }
 
 
+
+/**
+ * Finishes a row whose failure the live caller reports or rebuilds itself. A
+ * landed transaction settles the fee it was charged; anything else releases.
+ */
+async function finishFailedRow(
+  store: OutboxStore,
+  row: ChainTransactionRow,
+  from: OutboxStatus[],
+  to: 'FAILED' | 'EXPIRED',
+  patch: Partial<ChainTransactionRow> & { error: string },
+  charged?: { hash: string; fee: bigint },
+): Promise<void> {
+  try {
+    const moved = await completeOutboxRow(
+      row,
+      { status: to, error: patch.error, txHash: row.hash },
+      { transition: { from, to, patch }, domain: 'caller', store },
+    );
+    // Null means another path finished the row and owns its fees.
+    if (!moved) return;
+    if (charged) {
+      await settleLanded(moved, charged.hash, charged.fee);
+    } else {
+      await releaseSpend(moved.id);
+      await releaseBumpReservations(moved);
+    }
+  } catch (err) {
+    // The caller's own error must still surface; the worker picks the row up.
+    logger.warn({ err: err instanceof Error ? err.message : err, outboxId: row.id }, 'could not finish outbox row');
+  }
+}
 
 /**
  * Maps a sendTransaction response onto the outbox state machine (#35):
@@ -888,12 +1005,7 @@ async function acceptSend(
   const status = sendRes?.status ?? sendRes?.sendTransactionResponse?.status;
   if (status === 'ERROR') {
     const failure = classifyFailure({ contract, send: sendRes });
-    await store
-      .transition(row.id, ['SIGNED'], 'FAILED', {
-        error: failure.txCode ?? failure.class,
-        handledAt: new Date(),
-      })
-      .catch(() => undefined);
+    await finishFailedRow(store, row, ['SIGNED'], 'FAILED', { error: failure.txCode ?? failure.class });
     throw new ChainWriteFailure(
       { ...failure, txHash: failure.txHash ?? txHash },
       new Error(`sendTransaction returned ERROR (${failure.txCode ?? failure.class})`),
@@ -974,7 +1086,38 @@ async function confirmSubmitted<T>(c: ConfirmInput<T>): Promise<WriteResult<T>> 
         },
         update: { decision },
       })
-      .catch(() => undefined);
+      .catch((err) => logger.warn({ err, txHash: finalHash }, 'Could not record chain submission decision'));
+
+  const handoffToRecovery = async (): Promise<never> => {
+    await submissionRecord('PENDING');
+    let pendingRow: ChainTransactionRow | null;
+    try {
+      pendingRow = await store.transition(outboxRow.id, ['SUBMITTED'], 'PENDING', {});
+    } catch (err) {
+      throw new ChainError(
+        `${method} could not hand its submitted transaction to outbox recovery`,
+        null,
+        { outboxId: outboxRow.id, txHash: finalHash, cause: err instanceof Error ? err.message : String(err) },
+        'OUTBOX_HANDOFF_FAILED',
+      );
+    }
+    if (!pendingRow) {
+      const current = await store.findById(outboxRow.id);
+      if (!current || !['PENDING', 'SUCCESS', 'FAILED', 'EXPIRED'].includes(current.status)) {
+        throw new ChainError(
+          `${method} could not hand its submitted transaction to outbox recovery`,
+          null,
+          { outboxId: outboxRow.id, txHash: finalHash },
+          'OUTBOX_HANDOFF_FAILED',
+        );
+      }
+    }
+    throw new ChainPendingError(
+      `${method} submitted; outcome handed to outbox recovery (tx ${finalHash})`,
+      (pendingRow ?? outboxRow).id,
+      finalHash,
+    );
+  };
 
   const pollIntervalMs = 2000;
   // #35: the inline wait is bounded; past it the write returns CHAIN_PENDING
@@ -985,14 +1128,7 @@ async function confirmSubmitted<T>(c: ConfirmInput<T>): Promise<WriteResult<T>> 
   let decision: ExpiryDecision = 'PENDING';
 
   while (Date.now() - pollStart < maxPollTimeoutMs) {
-    if (c.signal?.aborted) {
-      throw new ChainError(
-        `${method} poll aborted`,
-        null,
-        { outcome: 'unknown', txHash: finalHash },
-        'CHAIN_SUBMISSION_TIMEOUT',
-      );
-    }
+    if (c.signal?.aborted) await handoffToRecovery();
 
     let txStatusRes: any;
     try {
@@ -1022,17 +1158,16 @@ async function confirmSubmitted<T>(c: ConfirmInput<T>): Promise<WriteResult<T>> 
         await submissionRecord('EXPIRED');
         // The live caller's expiry handling (#42 rebuild) stands in for the
         // completion handler, so the row is marked handled.
-        await store
-          .transition(outboxRow.id, ['SUBMITTED'], 'EXPIRED', {
-            error: 'expired without inclusion',
-            handledAt: new Date(),
-          })
-          .catch(() => undefined);
+        await finishFailedRow(store, outboxRow, ['SUBMITTED'], 'EXPIRED', { error: 'expired without inclusion' });
         throw new ExpiredError(`Transaction ${finalHash} expired without inclusion`, attemptId, finalHash);
       }
 
       if (decision === 'UNKNOWN') {
         await submissionRecord('UNKNOWN');
+        // Recorded on the row, which stays in flight for the recovery worker.
+        await store
+          .recordError(outboxRow.id, 'outcome unknown: beyond RPC retention window')
+          .catch(() => undefined);
         throw new ChainError(
           `Transaction ${finalHash} outcome is unknown (beyond RPC retention window)`,
           null,
@@ -1046,29 +1181,23 @@ async function confirmSubmitted<T>(c: ConfirmInput<T>): Promise<WriteResult<T>> 
   }
 
   if (decision === 'PENDING') {
-    await submissionRecord('PENDING');
     // #35: submitted but unconfirmed within the inline wait. The recovery
     // worker resolves it; the caller records an intermediate state.
-    const pendingRow = await store.transition(outboxRow.id, ['SUBMITTED'], 'PENDING', {}).catch(() => null);
-    throw new ChainPendingError(
-      `${method} submitted; outcome pending (tx ${finalHash})`,
-      (pendingRow ?? outboxRow).id,
-      finalHash,
-    );
+    await handoffToRecovery();
   }
 
   if (decision === 'FAILED') {
     await submissionRecord('FAILED');
     const errName = contractErrorName(contract, confirmedTx);
     // The live caller's error path stands in for the completion handler.
-    await store
-      .transition(outboxRow.id, ['SUBMITTED'], 'FAILED', {
-        landedHash: finalHash,
-        ledger: (confirmedTx as any)?.ledger ?? null,
-        error: errName ?? 'failed on-chain',
-        handledAt: new Date(),
-      })
-      .catch(() => undefined);
+    await finishFailedRow(
+      store,
+      outboxRow,
+      ['SUBMITTED'],
+      'FAILED',
+      { landedHash: finalHash, ledger: (confirmedTx as any)?.ledger ?? null, error: errName ?? 'failed on-chain' },
+      { hash: finalHash, fee: BigInt((confirmedTx as any)?.feeCharged ?? c.expectedTotal) },
+    );
     throw new ChainError(`${method} failed on-chain: ${errName ?? 'Unknown error'}`, errName, { method, txHash: finalHash });
   }
 
@@ -1077,6 +1206,9 @@ async function confirmSubmitted<T>(c: ConfirmInput<T>): Promise<WriteResult<T>> 
   const feeChargedRaw = (confirmedTx as any)?.feeCharged ?? (sendRes as any)?.feeCharged;
   const feeCharged = feeChargedRaw !== undefined ? BigInt(feeChargedRaw) : c.expectedTotal;
   const liveFeeDetails: FeeDetails = { ...c.feeDetails, feeCharged };
+  await settleLanded(outboxRow, finalHash, feeCharged).catch((err) =>
+    logger.warn({ err: err?.message, txHash: finalHash }, 'Failed to settle fee reservation'),
+  );
 
   await prisma.chainFee
     .upsert({
@@ -1309,6 +1441,15 @@ export const treasuryAvailableCapitalCached = async (
   );
 };
 
+/** Cash held by the treasury and the part owed to queued withdrawals (#478). */
+const treasuryLiquidAndQueueImpl = async (signal?: AbortSignal) => {
+  const [liquidRaw, queueReservedRaw] = await Promise.all([
+    read<bigint>('treasury', 'liquid_capital', async () => readClients.treasury().liquid_capital(), signal),
+    read<bigint>('treasury', 'queue_reserved', async () => readClients.treasury().queue_reserved(), signal),
+  ]);
+  return { liquidRaw, queueReservedRaw };
+};
+
 const treasuryRiskConfigImpl = (signal?: AbortSignal) =>
   read<RiskConfig>('treasury', 'get_config', async () => readClients.treasury().get_config(), signal);
 
@@ -1457,6 +1598,7 @@ const IMPLS = {
   quoteBuy: quoteBuyImpl,
   quoteSell: quoteSellImpl,
   treasuryAvailableCapital: treasuryAvailableCapitalImpl,
+  treasuryLiquidAndQueue: treasuryLiquidAndQueueImpl,
   treasuryRiskConfig: treasuryRiskConfigImpl,
   treasuryDailyUsage: treasuryDailyUsageImpl,
   agentCreateMarket: agentCreateMarketImpl,
@@ -1490,6 +1632,7 @@ export const getPrice = overridable('getPrice');
 export const quoteBuy = overridable('quoteBuy');
 export const quoteSell = overridable('quoteSell');
 export const treasuryAvailableCapital = overridable('treasuryAvailableCapital');
+export const treasuryLiquidAndQueue = overridable('treasuryLiquidAndQueue');
 export const treasuryRiskConfig = overridable('treasuryRiskConfig');
 export const treasuryDailyUsage = overridable('treasuryDailyUsage');
 export const agentCreateMarket = overridable('agentCreateMarket');

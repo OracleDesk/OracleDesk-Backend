@@ -1,3 +1,4 @@
+import { resyncRequired } from './socket-payloads';
 /**
  * Socket fan-out (#93): one elected instance reads the event bus and calls
  * io.emit. With the socket.io Redis Streams adapter that single emit reaches
@@ -133,11 +134,7 @@ export function startFanout(bus: EventBus, io: Pick<Server, 'emit'>, opts: Fanou
     }
     assertPublic(event.type);
     if (opts.monitor?.consumeResync()) {
-      io.emit('RESYNC_REQUIRED', {
-        reason: 'STREAM_GAP',
-        ledger: event.ledger,
-        streamId,
-      });
+      io.emit('RESYNC_REQUIRED', resyncRequired({ ledger: event.ledger, streamId }));
     }
     // Coalescable public traffic is the only thing shed under adapter lag;
     // reasoning traces, private rooms and admin events are never dropped here.
@@ -226,7 +223,7 @@ export function startLocalFanout(
   return bus.subscribe((event, streamId) => {
     assertPublic(event.type);
     if (opts.monitor?.consumeResync()) {
-      io.emit('RESYNC_REQUIRED', { reason: 'STREAM_GAP', ledger: event.ledger, streamId });
+      io.emit('RESYNC_REQUIRED', resyncRequired({ ledger: event.ledger, streamId }));
     }
     if (opts.monitor?.shedding() && isCoalescablePublic(event.type)) return;
     if (opts.throttle) {

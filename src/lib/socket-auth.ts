@@ -24,7 +24,15 @@ export interface SocketUser {
   exp: number;
 }
 
-export const PRIVATE_EVENTS = ['PAYMENT_CONFIRMED', 'PASS_EXPIRING', 'COPY_TRADE_CONFIRMED', 'POSITION_EXITED'] as const;
+// PREMIUM_DEVICE_EVICTED is sent by premium-session.service via notifyUser; without it
+// emitToUser throws and the eviction notice is silently dropped (#401).
+export const PRIVATE_EVENTS = [
+  'PAYMENT_CONFIRMED',
+  'PASS_EXPIRING',
+  'COPY_TRADE_CONFIRMED',
+  'POSITION_EXITED',
+  'PREMIUM_DEVICE_EVICTED',
+] as const;
 export type PrivateEvent = (typeof PRIVATE_EVENTS)[number];
 
 export type SocketAuthCode = 'INVALID_TOKEN' | 'TOKEN_EXPIRED' | 'TOKEN_IN_QUERY';

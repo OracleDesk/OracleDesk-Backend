@@ -341,6 +341,7 @@ export async function submitPaymentIntent(params: {
           type: 'DAILY_PASS',
           transfer,
           paymentIntentId: intent.id,
+          priceScheduleVersion: intent.priceScheduleVersion,
         });
         const updated = await tx.paymentIntent.update({
           where: { id },
@@ -358,36 +359,10 @@ export async function submitPaymentIntent(params: {
             failureCode: null,
           },
         });
-        return { status: 'REFUND_REQUIRED' as const, intent: view(updated) };
-      }
-
-      const settlement = await settleVerifiedTransfer(tx, {
-        userId,
-        type: 'DAILY_PASS',
-        transfer,
-        paymentIntentId: intent.id,
-        priceScheduleVersion: intent.priceScheduleVersion,
-      });
-      const updated = await tx.paymentIntent.update({
-        where: { id },
-        data: {
-          status: PaymentIntentStatus.CONFIRMED,
-          txHash,
-          subscriptionId: settlement.subscription.id,
-          paymentEventId: settlement.paymentEventId,
-          overpaymentRaw: overpaymentRaw > 0n ? overpaymentRaw.toString() : null,
-          underpaymentRaw: null,
-          latePayment: false,
-          refundRequired: false,
-          confirmedAt: new Date(),
-          nextAttemptAt: null,
-          failureCode: null,
-        },
-      });
-      return { status: 'CONFIRMED' as const, intent: view(updated) };
-    },
-    { waitMs: 30_000, timeoutMs: 60_000 },
-  );
+        return { kind: 'RESULT' as const, result: { status: 'CONFIRMED' as const, intent: view(updated) } };
+      },
+      { waitMs: 30_000, timeoutMs: 60_000 },
+    );
 
     if (!claim.acquired) {
       throw new AppError(409, 'PAYMENT_CLAIM_IN_PROGRESS', 'This payment is being processed; retry shortly');

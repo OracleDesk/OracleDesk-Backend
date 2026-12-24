@@ -126,7 +126,7 @@ async function recordTraderCycle(closedTodayPnl = -5): Promise<unknown[]> {
   };
   // Treasury capital and caps (#76): the same 10 000 USDC the old constant
   // assumed, with caps that do not bind.
-  (chain as any).treasuryAvailableCapital = async () => { calls.push({ call: 'chain.treasuryAvailableCapital' }); return 100_000_000_000n; };
+  (chain as any).treasuryLiquidAndQueue = async () => { calls.push({ call: 'chain.treasuryLiquidAndQueue' }); return { liquidRaw: 100_000_000_000n, queueReservedRaw: 0n }; };
   (chain as any).treasuryRiskConfig = async () => { calls.push({ call: 'chain.treasuryRiskConfig' }); return { max_trade: 10n ** 15n, max_market: 10n ** 15n, max_daily: 10n ** 15n }; };
   (chain as any).treasuryDailyUsage = async () => { calls.push({ call: 'chain.treasuryDailyUsage' }); return { amount: 0n, day_start: 0n }; };
   p.chainEvent.findFirst = rec('chainEvent.findFirst', () => null);

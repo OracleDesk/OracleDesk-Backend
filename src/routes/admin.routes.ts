@@ -45,6 +45,10 @@ import {
   triggerReconciliationRun,
   triggerTraceAuditRun,
   voidDisputeTx,
+  getLlmCanary,
+  setLlmModelDemotion,
+  listForeignTraceCopies,
+  acknowledgeForeignTraceCopy,
 } from '../controllers/admin.controller';
 
 const router = Router();
@@ -115,6 +119,12 @@ router.get('/chain/spec-compat', requirePermission('admin.read'), getSpecCompat)
 router.get('/chain/signing-keys', requirePermission('chain.signing_keys'), requireStepUp, getChainSigningKeys);
 router.post('/chain/signing-keys/register', ...adminMutation('chain.signing_keys'), registerChainSigningKey);
 router.post('/chain/signing-keys/:publicKey/retire', ...adminMutation('chain.signing_keys'), retireChainSigningKey);
+
+// LLM canary diagnostics and admin control (#296, #398)
+router.get('/llm/canary', requirePermission('admin.read'), getLlmCanary);
+router.post('/llm/canary/demotion', requirePermission('agents.manage'), requireStepUp, setLlmModelDemotion);
+router.get('/trace-audit/foreign-copies', requirePermission('admin.read'), listForeignTraceCopies);
+router.post('/trace-audit/foreign-copies/:id/ack', requirePermission('admin.read'), requireStepUp, acknowledgeForeignTraceCopy);
 
 // Portfolio risk snapshots (#280)
 import { getRiskPortfolio, getRiskPortfolioHistory, runRiskPortfolio } from '../controllers/risk.controller';
