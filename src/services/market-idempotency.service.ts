@@ -253,6 +253,7 @@ export async function linkLandedMarket(
           onChainMarketId,
           creationTxHash: txHash ?? undefined,
           status: 'ACTIVE',
+          seedState: market.seedAmountRaw != null ? 'COMMITTED' : undefined,
         },
       });
 

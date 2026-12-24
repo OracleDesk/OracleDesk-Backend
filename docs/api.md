@@ -94,6 +94,12 @@ the same key on every retry of it.
 | `POST /x402/allowance/reserve`, `/commit`, `/release` | **required** (service calls, scope `anon`) |
 | `POST /auth/challenge`, `POST /auth/verify` | not supported (the handshake is single-use, and `/auth/verify` returns a JWT that is never stored) |
 
+**Admin mutations** (every non-GET route under `/admin`) take an `Idempotency-Key` too. The middleware order is
+permission → step-up → idempotency, so a replay never bypasses a permission or step-up check, and keys are scoped by the
+admin's wallet address. `ADMIN_IDEMPOTENCY_MODE=warn` (default) logs a missing key; `require` rejects it with 400
+`IDEMPOTENCY_KEY_REQUIRED`. Pause, resume, dispute ack/cancel-tx/void-tx, trace-audit run, reconciliation run and risk
+portfolio run now require step-up.
+
 - **Format:** 1–255 printable ASCII characters. A UUID (`crypto.randomUUID()`) is recommended.
 - **Scope:** `(user, method, route template, key)`. The same key from another user or on another route never collides.
 - **TTL:** 24 h. Expired keys are purged hourly.

@@ -14,6 +14,14 @@ datasource db {
 
 // ─────────────────────────── ENUMS ───────────────────────────
 
+/// Lifecycle of the seed written to a market row (#452): only RESERVED (in flight) and COMMITTED seeds count against the budget.
+enum SeedState {
+  RESERVED
+  COMMITTED
+  RELEASED
+  SIMULATED
+}
+
 enum MarketStatus {
   PENDING
   ACTIVE
@@ -256,6 +264,11 @@ model Market {
   /// CHECK: markets_seed_amount_raw_digits (seedAmountRaw IS NULL OR digits only)
   /// Seed liquidity in 7-decimal USDC base units.
   seedAmountRaw        String?
+  /// Null for legacy rows; see SeedState.
+  seedState            SeedState?
+  seedReleasedAt       DateTime?                   @db.Timestamptz(3)
+  /// Ledger close time of the creation transaction that moved the seed (#454); null until it lands.
+  seededAt             DateTime?                   @db.Timestamptz(3)
   /// CHECK: markets_question_hash_format (questionHash IS NULL OR 64 hex chars)
   /// sha256 (hex) of the canonical question JSON pinned at metaUri.
   questionHash         String?
@@ -305,6 +318,7 @@ model Market {
   @@index([settlementCurrency])
   @@index([resolvedAt])
   @@index([lastReconciledAt])
+  @@index([status, seedState])
   @@index([resolutionSpec], type: Gin)
   @@map("markets")
 }
