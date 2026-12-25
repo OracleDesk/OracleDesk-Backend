@@ -1500,6 +1500,12 @@ model IdempotencyKey {
   responseCode    Int?
   responseBody    Json?
   responseHeaders Json?
+  /// AES-256-GCM sealed response bytes (tag appended); null for legacy rows
+  responseCiphertext Bytes?
+  responseNonce      Bytes?
+  responseKeyId      String?
+  /// v1-aes256gcm
+  responseFormat     String?
   createdAt       DateTime @default(now())
   expiresAt       DateTime
 

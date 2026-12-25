@@ -58,6 +58,8 @@ export interface SequenceContext {
   assertHeld(): void;
   /** Advance the cached sequence on an accepted submission. */
   advanceSequence(): Promise<void>;
+  /** Move the cached sequence forward to `seq` (never backwards), fenced. */
+  advanceTo(seq: bigint): Promise<void>;
   /** Reserve the allocated sequence (e.g. after send timeout or unknown outcome). */
   reserveAllocated(): Promise<void>;
   /** Re-read the sequence from RPC after a bad-sequence rejection. */
@@ -289,6 +291,12 @@ export async function withSourceAccount<T>(
     },
     advanceSequence: () => advance(allocated + 1n),
     reserveAllocated: () => advance(allocated + 1n),
+    advanceTo: async (seq: bigint) => {
+      if (seq <= allocated) return;
+      await advance(seq);
+      allocated = seq;
+      accountObj.sequenceNumber = () => seq.toString();
+    },
     resync: async (_reason: 'bad-sequence' = 'bad-sequence') => {
       const rpcSeq = await readRpcSequence(account, d);
       const k = { seq: seqKey, fence: fenceKey, lock };

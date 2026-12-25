@@ -196,6 +196,8 @@ export const envObjectSchema = z
     URI_REQUEST_SIGNING_SECRET: optionalString,
     // Dedicated Ed25519 key for signing reasoning traces (#273); never reused.
     TRACE_SIGNING_KEY: optionalString,
+    // 32-byte base64 AES-256-GCM key sealing stored idempotent responses (#477).
+    IDEMPOTENCY_ENCRYPTION_KEY: optionalString,
     TRACE_SIGNING_PREVIOUS_KEYS: commaList(
       z.string().regex(/^[0-9a-f]{64}$/i, 'must be a 64-char hex Ed25519 public key'),
       '',
@@ -235,6 +237,9 @@ export const envObjectSchema = z
     AUTH_IP_HASH_SALT: optionalString,
     // Express `trust proxy`; a comma list of hops or addresses, or "true".
     TRUST_PROXY: optionalString,
+    // Requests per 5 minutes for one target wallet on the auth routes (#481).
+    RATE_LIMIT_AUTH_WALLET_PER_5MIN: z.string().default('10').transform(Number)
+      .pipe(z.number().int().min(1).max(100000)),
     // ── Premium session device cap (#288) ────────────────────────────────
     PREMIUM_MAX_DEVICES: z.string().default('2').transform(Number)
       .pipe(z.number().int().min(1).max(20)),

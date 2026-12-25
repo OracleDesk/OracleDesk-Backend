@@ -48,7 +48,7 @@ import {
   type PgLease,
 } from '../../lib/pg-lease';
 import { prisma } from '../../lib/prisma';
-import { readClients, rpcServer } from './clients';
+import { agentAddresses, readClients, rpcServer } from './clients';
 import { contractErrorName } from './errors';
 import { FeeBumpCapExceeded, buildFeeBump, innerInclusionPerOp, planBump } from './fee-bump';
 import {
@@ -878,6 +878,46 @@ export async function settleLandedFees(
   return { charged, source };
 }
 
+function isAgentAccount(source: string | null | undefined): boolean {
+  if (!source) return false;
+  try {
+    return Object.values(agentAddresses()).includes(source);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resubmits a stored envelope. Agent-account rows go out under the source-account
+ * lock so they are serialized with inline writers; the cached sequence moves to
+ * the envelope's sequence when the network accepts it and is re-read after a
+ * rejection or timeout. A lock timeout throws, so there is never an unlocked send.
+ */
+async function resubmitSigned(
+  source: string | null | undefined,
+  signed: Transaction,
+  server: Pick<rpc.Server, 'sendTransaction'>,
+): Promise<rpc.Api.SendTransactionResponse> {
+  const send = () => withCallerClass('agent', () => withTimeout('rpc-write', () => server.sendTransaction(signed)));
+  if (!source || !isAgentAccount(source)) return send();
+  return withSourceAccount(source, async (ctx) => {
+    let resp: rpc.Api.SendTransactionResponse;
+    try {
+      resp = await send();
+    } catch (err) {
+      await ctx.resync().catch((resyncErr) => logger.warn({ err: resyncErr, source }, 'outbox: resync after resubmit timeout failed'));
+      throw err;
+    }
+    if (resp.status === 'PENDING' || resp.status === 'DUPLICATE') {
+      // BigInt, never Number: account sequences exceed 2^53.
+      await ctx.advanceTo(BigInt(signed.sequence));
+    } else if (resp.status === 'ERROR') {
+      await ctx.resync().catch((resyncErr) => logger.warn({ err: resyncErr, source }, 'outbox: resync after rejected resubmit failed'));
+    }
+    return resp;
+  }, { waitMs: config.OUTBOX_POLL_MS });
+}
+
 /** Resolves one row against chain state. Exposed for the indexer hook. */
 export async function recoverRow(
   row: ChainTransactionRow,
@@ -1009,9 +1049,7 @@ export async function recoverRow(
   if (row.status === 'SIGNED' && row.envelopeXdr) {
     try {
       const signed = TransactionBuilder.fromXDR(row.envelopeXdr, config.STELLAR_NETWORK_PASSPHRASE) as Transaction;
-      const resp = await withCallerClass('agent', () =>
-        withTimeout('rpc-write', () => server.sendTransaction(signed)),
-      );
+      const resp = await resubmitSigned(row.source, signed, server);
       if (resp.status === 'PENDING' || resp.status === 'DUPLICATE') {
         await store.transition(row.id, ['SIGNED'], 'SUBMITTED', { submitLedger: resp.latestLedger ?? null });
         stats.resubmitted++;
