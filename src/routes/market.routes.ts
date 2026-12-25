@@ -100,7 +100,7 @@ router.get(
 // Idempotency-Key required (#123): a retry replays the stored 202 and its
 // jobId instead of starting a second paid market-maker cycle.
 router.post('/generate', generateLimiter, requireAuth, requirePermission('markets.generate'), idempotent({ required: true }), triggerMarketGeneration);
-router.get('/generation-status/:jobId', requireAuth, noStore(), getMarketGenerationStatus);
+router.get('/generation-status/:jobId', requireAuth, requirePermission('markets.generate'), noStore(), getMarketGenerationStatus);
 
 router.get(
   '/:id/provenance',

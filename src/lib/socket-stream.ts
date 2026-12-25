@@ -14,6 +14,7 @@
  */
 import { createAdapter } from '@socket.io/redis-streams-adapter';
 import type Redis from 'ioredis';
+import { Server } from 'socket.io';
 import { config } from '../config';
 import { logger } from './logger';
 import { blockingRedisOptions, getRedis } from './redis';
@@ -275,6 +276,18 @@ export function createSocketStreamAdapter(
       adapterClient.disconnect();
     },
   };
+}
+
+/**
+ * For roles that serve no sockets (worker, indexer): a server with no listener
+ * that only publishes to the adapter stream, so the api pod holding a user's
+ * socket delivers the private event (#479).
+ */
+export function createEmitOnlyServer(opts: { redis?: Redis } = {}): { io: Server; close: () => Promise<void> } {
+  const { adapter, close } = createSocketStreamAdapter(opts);
+  const io = new Server();
+  io.adapter(adapter);
+  return { io, close };
 }
 
 /**

@@ -265,6 +265,7 @@ test('GET /portfolio derives capital from the treasury and serialises raw amount
   (prisma.correlationSnapshot.findFirst as any) = async () => null;
   const prev = setChainOverrides({
     treasuryAvailableCapital: async () => 800n * USDC + 5n,
+    treasuryLiquidAndQueue: async () => ({ liquidRaw: 800n * USDC + 5n, queueReservedRaw: 0n }),
     treasuryRiskConfig: async () => ({ agent: 'G', collateral: 'C', market_core: 'M', max_trade: 50n * USDC, max_market: 100n * USDC, max_daily: 200n * USDC }),
     treasuryDailyUsage: async () => ({ amount: 15n * USDC, day_start: 1_792_310_400n }),
   });

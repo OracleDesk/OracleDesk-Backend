@@ -23,7 +23,8 @@ import { CONTRACTS } from '../config/contracts';
 import { logger } from '../lib/logger';
 import { agentClients, agentKeypair, agentSigner, signerFor, readClients } from './stellar/clients';
 import { ChainError, ChainPendingError, TransactionError, contractErrorName, ArchivedEntryError } from './stellar/errors';
-import { releaseSpend, reserveWriteSpend, settleLanded } from './stellar/fee-spend';
+import { decodeChainError, isArchived, isContractError } from './stellar/error-decode';
+import { releaseSpend, settleLanded } from './stellar/fee-spend';
 import {
   completeOutboxRow,
   parseReturnValue,
@@ -44,9 +45,9 @@ import {
 } from './stellar/failures';
 import { withTimeout, TimeoutError, sleep } from '../lib/resilience';
 import type { Category, Config as MarketCoreConfig, Market as OnChainMarket, Outcome, Position } from '../generated/market-core';
-import type { Trace, TraceAction as RegistryTraceAction } from '../generated/reasoning-registry';
+import type { Trace } from '../generated/reasoning-registry';
 import type { DailyUsage, RiskConfig } from '../generated/treasury';
-import type { PriceConfig, ResolutionState, ScaledPriceConfig, SignerConfig } from '../generated/resolver';
+import type { PriceConfig, ResolutionState, SignerConfig } from '../generated/resolver';
 import { getRedis } from '../lib/redis';
 import {
   chainKey,
@@ -193,7 +194,7 @@ export function activeAgentWriteCount(): number {
 export function simulatedValue<T>(contract: ContractKey, method: string, tx: AssembledTransaction<unknown>): T {
   const sim = tx.simulation as { error?: string } | undefined;
   const hostError = typeof sim?.error === 'string' ? sim.error : undefined;
-  if (hostError && /archived|restore/i.test(hostError)) {
+  if (isArchived(decodeChainError({ simulation: tx.simulation, hostErrorText: hostError }, { contract }))) {
     throw new ArchivedEntryError(`Simulation failed due to archived state: ${hostError}`, { method });
   }
 
@@ -202,20 +203,22 @@ export function simulatedValue<T>(contract: ContractKey, method: string, tx: Ass
     raw = tx.result;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/archived|restore/i.test(msg)) {
+    const decoded = decodeChainError({ err, simulation: tx.simulation, hostErrorText: hostError }, { contract });
+    if (isArchived(decoded)) {
       throw new ArchivedEntryError(`Simulation failed due to archived state: ${msg}`, { method });
     }
-    throw new ChainError(`${method} simulation failed`, contractErrorName(contract, err, hostError), { method });
+    throw new ChainError(`${method} simulation failed`, contractErrorName(contract, err, hostError), { method, decoded });
   }
 
   if (raw && typeof raw === 'object' && 'isOk' in raw && typeof (raw as { isOk: unknown }).isOk === 'function') {
     const result = raw as { isOk(): boolean; unwrap(): T };
     if (!result.isOk()) {
       const name = contractErrorName(contract, raw, hostError);
-      if (name && /archived|restore/i.test(name)) {
+      const decoded = decodeChainError({ err: raw, simulation: tx.simulation, hostErrorText: hostError }, { contract });
+      if (isArchived(decoded)) {
         throw new ArchivedEntryError(`Contract entry is archived: ${name}`, { method, contractError: name });
       }
-      throw new ChainError(`${method} failed: ${name ?? 'contract error'}`, name, { method });
+      throw new ChainError(`${method} failed: ${name ?? 'contract error'}`, name, { method, decoded });
     }
     return result.unwrap();
   }
@@ -236,11 +239,13 @@ async function readTx<T>(
         tx = await call();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/archived|restore/i.test(msg)) {
+        const decoded = decodeChainError({ err }, { contract });
+        if (isArchived(decoded)) {
           throw new ArchivedEntryError(`Simulation failed due to archived state: ${msg}`, { method });
         }
         throw new ChainError(`${method} read failed`, contractErrorName(contract, err), {
           method,
+          decoded,
           cause: msg,
         });
       }
@@ -1371,12 +1376,9 @@ export const getOnChainTraceOrNull = async (traceId: bigint, signal?: AbortSigna
   try {
     return await getOnChainTrace(traceId, signal);
   } catch (err: any) {
-    if (
-      err instanceof ChainError &&
-      (err.contractError === 'TraceNotFound' ||
-        err.message.includes('TraceNotFound') ||
-        err.message.includes('#5'))
-    ) {
+    // Only the registry's own TraceNotFound code (5) means "no such trace"; text matching
+    // also matched #50, #51 and unrelated messages.
+    if (err instanceof ChainError && isContractError(err.details?.decoded as never, 'reasoningRegistry', 'TraceNotFound')) {
       return null;
     }
     throw err;
@@ -1439,6 +1441,15 @@ export const treasuryAvailableCapitalCached = async (
   );
 };
 
+/** Cash held by the treasury and the part owed to queued withdrawals (#478). */
+const treasuryLiquidAndQueueImpl = async (signal?: AbortSignal) => {
+  const [liquidRaw, queueReservedRaw] = await Promise.all([
+    read<bigint>('treasury', 'liquid_capital', async () => readClients.treasury().liquid_capital(), signal),
+    read<bigint>('treasury', 'queue_reserved', async () => readClients.treasury().queue_reserved(), signal),
+  ]);
+  return { liquidRaw, queueReservedRaw };
+};
+
 const treasuryRiskConfigImpl = (signal?: AbortSignal) =>
   read<RiskConfig>('treasury', 'get_config', async () => readClients.treasury().get_config(), signal);
 
@@ -1466,7 +1477,7 @@ export interface CreateMarketArgs {
 
 const agentCreateMarketImpl = (args: CreateMarketArgs, signal?: AbortSignal, ref?: WriteRef) =>
   write<bigint>('MARKET_MAKER', 'market_create', 'treasury', 'agent_create_market', { ...args }, async (opts, signer) =>
-    agentClients.treasury(signer).agent_create_market({ ...args, agent: String(signer?.publicKey ?? signerFor('MARKET_MAKER').publicKey) }, opts as any), signal, ref,
+    agentClients.treasury(signer).agent_create_market(args, opts as any), signal, ref,
   );
 
 export type AgentBuyArgs = { market_id: bigint; outcome: Outcome; collateral_in: bigint; min_shares_out: bigint };
@@ -1486,7 +1497,7 @@ const agentBuyImpl = (
 ) => {
   const resolver = typeof args === 'function' ? args : async () => args;
   return write<bigint>('TRADER', 'trade', 'treasury', 'agent_buy', { ...(typeof args === 'function' ? {} : args), ...meta }, async (opts, signer) =>
-    agentClients.treasury(signer).agent_buy({ ...(await resolver()), agent: String(signer?.publicKey ?? signerFor('TRADER').publicKey) }, opts as any), signal, ref);
+    agentClients.treasury(signer).agent_buy(await resolver(), opts as any), signal, ref);
 };
 
 const agentSellImpl = (
@@ -1495,12 +1506,12 @@ const agentSellImpl = (
   ref?: WriteRef,
 ) =>
   write<bigint>('TRADER', 'trade', 'treasury', 'agent_sell', args, async (opts, signer) =>
-    agentClients.treasury(signer).agent_sell({ ...args, agent: String(signer?.publicKey ?? signerFor('TRADER').publicKey) }, opts as any), signal, ref,
+    agentClients.treasury(signer).agent_sell(args, opts as any), signal, ref,
   );
 
 const closeTradeImpl = (marketId: bigint, signal?: AbortSignal, ref?: WriteRef) =>
   write<bigint>('TRADER', 'trade', 'treasury', 'close_trade', { market_id: marketId }, async (opts, signer) =>
-    agentClients.treasury(signer).close_trade({ market_id: marketId, agent: String(signer?.publicKey ?? signerFor('TRADER').publicKey) }, opts as any), signal, ref,
+    agentClients.treasury(signer).close_trade({ market_id: marketId }, opts as any), signal, ref,
   );
 
 const publishTraceImpl = (args: {
@@ -1514,16 +1525,6 @@ const publishTraceImpl = (args: {
     agentClients.reasoningRegistry(signer).publish_trace(args, opts as any), signal, ref,
   );
 
-const commitTraceImpl = (args: { agent: string; market_id: bigint; action: RegistryTraceAction; commitment: Buffer; reveal_deadline_secs: bigint }, signal?: AbortSignal, ref?: WriteRef) =>
-  write<bigint>('TRADER', 'trace_publish', 'reasoningRegistry', 'commit_trace', args, async (opts, signer) =>
-    agentClients.reasoningRegistry(signer).commit_trace(args, opts as any), signal, ref ?? { kind: 'trace.commit' },
-  );
-
-const revealTraceImpl = (args: { agent: string; commit_id: bigint; trace_hash: Buffer; salt: Buffer; ipfs_cid: string }, signal?: AbortSignal, ref?: WriteRef) =>
-  write<bigint>('TRADER', 'trace_publish', 'reasoningRegistry', 'reveal_trace', args, async (opts, signer) =>
-    agentClients.reasoningRegistry(signer).reveal_trace(args, opts as any), signal, ref ?? { kind: 'trace.reveal' },
-  );
-
 // ─── Resolver writes (#90) ───────────────────────────────────────────────────
 // Both calls are permissionless; the agent only pays the fee and provides the
 // source account. Reveal commits the price spec; resolve reads the feed at
@@ -1533,26 +1534,16 @@ export const registerPriceSpec = (
   marketId: bigint,
   spec: PriceConfig,
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.price_spec', refId: marketId.toString() },
+  ref: WriteRef = { kind: 'resolver.price_spec' },
 ) =>
   write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'register_price_spec', { market_id: marketId, spec }, async (opts) =>
     agentClients.resolver().register_price_spec({ market_id: marketId, spec }, opts as any), signal, ref,
   );
 
-export const registerScaledPriceSpec = (
-  marketId: bigint,
-  spec: ScaledPriceConfig,
-  signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.price_spec' },
-) =>
-  write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'register_scaled_price_spec', { market_id: marketId, spec }, async (opts) =>
-    agentClients.resolver().register_scaled_price_spec({ market_id: marketId, spec }, opts as any), signal, ref,
-  );
-
 export const resolvePrice = (
   marketId: bigint,
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.resolve_price', refId: marketId.toString() },
+  ref: WriteRef = { kind: 'resolver.resolve_price' },
 ) =>
   write<Outcome>('MARKET_MAKER', 'maintenance', 'resolver', 'resolve_price', { market_id: marketId }, async (opts) =>
     agentClients.resolver().resolve_price({ market_id: marketId }, opts as any), signal, ref,
@@ -1562,7 +1553,7 @@ const registerSignerSpecImpl = (
   marketId: bigint,
   spec: SignerConfig,
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.signer_spec', refId: marketId.toString() },
+  ref: WriteRef = { kind: 'resolver.signer_spec' },
 ) =>
   write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'register_signer_spec', { market_id: marketId, spec }, async (opts) =>
     agentClients.resolver().register_signer_spec({ market_id: marketId, spec }, opts as any), signal, ref,
@@ -1573,7 +1564,7 @@ const attestImpl = (
   signerPublicKey: string,
   outcome: 'YES' | 'NO',
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.attest', refId: marketId.toString() },
+  ref: WriteRef = { kind: 'resolver.attest' },
 ) =>
   write<void>('MARKET_MAKER', 'maintenance', 'resolver', 'attest', { market_id: marketId, signer: signerPublicKey, outcome }, async (opts, signer) =>
     agentClients.resolver(signer).attest({
@@ -1586,7 +1577,7 @@ const attestImpl = (
 const finalizeSignersImpl = (
   marketId: bigint,
   signal?: AbortSignal,
-  ref: WriteRef = { kind: 'resolver.finalize_signers', refId: marketId.toString() },
+  ref: WriteRef = { kind: 'resolver.finalize_signers' },
 ) =>
   write<Outcome>('MARKET_MAKER', 'maintenance', 'resolver', 'finalize_signers', { market_id: marketId }, async (opts, signer) =>
     agentClients.resolver(signer).finalize_signers({ market_id: marketId }, opts as any), signal, ref,
@@ -1607,6 +1598,7 @@ const IMPLS = {
   quoteBuy: quoteBuyImpl,
   quoteSell: quoteSellImpl,
   treasuryAvailableCapital: treasuryAvailableCapitalImpl,
+  treasuryLiquidAndQueue: treasuryLiquidAndQueueImpl,
   treasuryRiskConfig: treasuryRiskConfigImpl,
   treasuryDailyUsage: treasuryDailyUsageImpl,
   agentCreateMarket: agentCreateMarketImpl,
@@ -1614,8 +1606,6 @@ const IMPLS = {
   agentSell: agentSellImpl,
   closeTrade: closeTradeImpl,
   publishTrace: publishTraceImpl,
-  commitTrace: commitTraceImpl,
-  revealTrace: revealTraceImpl,
   registerSignerSpec: registerSignerSpecImpl,
   attest: attestImpl,
   finalizeSigners: finalizeSignersImpl,
@@ -1642,6 +1632,7 @@ export const getPrice = overridable('getPrice');
 export const quoteBuy = overridable('quoteBuy');
 export const quoteSell = overridable('quoteSell');
 export const treasuryAvailableCapital = overridable('treasuryAvailableCapital');
+export const treasuryLiquidAndQueue = overridable('treasuryLiquidAndQueue');
 export const treasuryRiskConfig = overridable('treasuryRiskConfig');
 export const treasuryDailyUsage = overridable('treasuryDailyUsage');
 export const agentCreateMarket = overridable('agentCreateMarket');
@@ -1649,8 +1640,6 @@ export const agentBuy = overridable('agentBuy');
 export const agentSell = overridable('agentSell');
 export const closeTrade = overridable('closeTrade');
 export const publishTrace = overridable('publishTrace');
-export const commitTrace = overridable('commitTrace');
-export const revealTrace = overridable('revealTrace');
 export const marketCoreConfig = overridable('marketCoreConfig');
 export const getPosition = overridable('getPosition');
 export const getPositionWithLedger = overridable('getPositionWithLedger');

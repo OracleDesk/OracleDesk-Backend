@@ -3,6 +3,7 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
+import { config } from '../config';
 import { canonicalJsonBounded, sha256Hex } from '../utils/hash.util';
 import { sendError } from '../utils/response.util';
 import { IdempotencyKeyRotatedError, SEALED_FORMAT, encryptionConfigured, openResponse, sealResponse, type Sealed } from './idempotency-crypto';
@@ -304,11 +305,42 @@ function captureAndStore(res: Response, id: string, s: IdempotencyScope, fingerp
   });
 }
 
-export function idempotent(opts: { required?: boolean; ttlHours?: number; lockSeconds?: number; replay?: IdempotencyReplayMode } = {}): RequestHandler {
+interface IdempotentOptions {
+  required?: boolean;
+  ttlHours?: number;
+  lockSeconds?: number;
+  replay?: IdempotencyReplayMode;
+  /** Overrides the default scope (`req.user.userId`), e.g. to key admin actions by wallet address. */
+  scope?: (req: Request) => string;
+}
+
+export function idempotent(opts: IdempotentOptions = {}): RequestHandler {
   return named(opts.required ? 'idempotent(required)' : 'idempotent', idempotentImpl(opts));
 }
 
-function idempotentImpl(opts: { required?: boolean; ttlHours?: number; lockSeconds?: number; replay?: IdempotencyReplayMode } = {}): RequestHandler {
+/**
+ * Idempotency for admin mutations (#453). Scoped by the admin's wallet address
+ * (the identity permissions are checked against). Mount it after
+ * `requirePermission` and `requireStepUp` so a replay never bypasses them.
+ * `ADMIN_IDEMPOTENCY_MODE=warn` logs a missing key and proceeds; `require` answers 400.
+ */
+export function adminIdempotent(opts: { lockSeconds?: number } = {}): RequestHandler {
+  const scope = (req: Request) => `admin:${req.user?.walletAddress ?? 'anon'}`;
+  const strict = idempotent({ required: true, scope, lockSeconds: opts.lockSeconds });
+  const lenient = idempotent({ required: false, scope, lockSeconds: opts.lockSeconds });
+  return named('adminIdempotent', (req: Request, res: Response, next: NextFunction) => {
+    if (config.ADMIN_IDEMPOTENCY_MODE === 'require') return strict(req, res, next);
+    if (req.get(IDEMPOTENCY_HEADER) === undefined) {
+      logger.warn(
+        { route: `${req.baseUrl}${req.route?.path ?? ''}`, actor: req.user?.walletAddress },
+        'admin mutation without Idempotency-Key',
+      );
+    }
+    return lenient(req, res, next);
+  });
+}
+
+function idempotentImpl(opts: IdempotentOptions = {}): RequestHandler {
   const mode: IdempotencyReplayMode = opts.replay ?? 'exact';
   const ttlMs = (opts.ttlHours ?? DEFAULT_TTL_HOURS) * 3_600_000;
   const lockMs = (opts.lockSeconds ?? DEFAULT_LOCK_SECONDS) * 1_000;
@@ -330,7 +362,7 @@ function idempotentImpl(opts: { required?: boolean; ttlHours?: number; lockSecon
     }
 
     const route = routeTemplate(req);
-    const scope: IdempotencyScope = { scope: req.user?.userId ?? 'anon', method: req.method, route, key };
+    const scope: IdempotencyScope = { scope: opts.scope ? opts.scope(req) : (req.user?.userId ?? 'anon'), method: req.method, route, key };
     const fingerprint = requestFingerprint(req, route);
     const now = new Date();
     const row = { fingerprint, lockedUntil: new Date(now.getTime() + lockMs), expiresAt: new Date(now.getTime() + ttlMs) };

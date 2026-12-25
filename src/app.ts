@@ -27,7 +27,6 @@ import { createHealthRouter } from './routes/health.routes';
 import { health } from './services/health.service';
 import { isAllowedOrigin, socketMetrics } from './lib/socket-limits';
 import { captureRawBody } from './middlewares/service-auth.middleware';
-import internalRoutes from './routes/internal.routes';
 
 const app = express();
 
@@ -84,17 +83,7 @@ app.use(cors({
   },
   credentials: true,
   // #123: let browsers send Idempotency-Key and read Idempotent-Replayed.
-  // #390: cookie-mode frontend sends these on every request/preflight.
-  allowedHeaders: [
-    'Content-Type',
-    'Authorization',
-    'Idempotency-Key',
-    'If-None-Match',
-    'X-CSRF-Token',
-    'X-Session-Mode',
-    'X-Challenge-Hash',
-    'traceparent',
-  ],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'If-None-Match'],
   exposedHeaders: ['Idempotent-Replayed', 'Retry-After', 'X-Request-Id', 'ETag'],
 }));
 
@@ -161,8 +150,6 @@ app.use('/sep7', sep7Router);
 
 // ─── API Routes ───
 app.use('/api/v1', router);
-// x402 key release is an internal HMAC-authenticated integration surface.
-app.use('/api/v1/x402/internal', internalRoutes);
 
 // ─── 404 Handler ───
 app.use((_req, res) => {

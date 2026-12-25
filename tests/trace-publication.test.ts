@@ -22,22 +22,12 @@ interface Store {
   pubs: Map<string, any>;
   traces: Map<string, any>;
   markets: Map<string, any>;
-  commits: Map<string, any>;
-  outbox: any[];
 }
 
-function makeDb(opts: {
-  onChainMarketId?: bigint | null;
-  marketStatus?: string;
-  trace?: Record<string, unknown>;
-  pub?: Record<string, unknown>;
-  commit?: Record<string, unknown> | null;
-  outbox?: Array<Record<string, unknown>>;
-} = {}) {
-  const store: Store = { pubs: new Map(), traces: new Map(), markets: new Map(), commits: new Map(), outbox: opts.outbox ?? [] };
+function makeDb(opts: { onChainMarketId?: bigint | null; marketStatus?: string; trace?: Record<string, unknown>; pub?: Record<string, unknown> } = {}) {
+  const store: Store = { pubs: new Map(), traces: new Map(), markets: new Map() };
   store.markets.set('m1', { id: 'm1', onChainMarketId: opts.onChainMarketId ?? null, status: opts.marketStatus ?? 'PENDING' });
   store.traces.set('t1', { id: 't1', marketId: 'm1', traceHash: null, ipfsCid: null, onChainTraceId: null, verified: false, ...opts.trace });
-  if (opts.commit) store.commits.set('t1', opts.commit);
   store.pubs.set('p1', {
     id: 'p1', traceId: 't1', action: 'create_market', payload: { decision: 'x' },
     status: 'AWAITING_PIN', attempts: 0, submittedTraceId: null, lastError: null, nextAttemptAt: new Date(0),
@@ -62,15 +52,6 @@ function makeDb(opts: {
         return { ...t, market: m ? { onChainMarketId: m.onChainMarketId, status: m.status } : null };
       },
       update: async ({ where, data }: any) => Object.assign(store.traces.get(where.id), data),
-    },
-    traceCommit: {
-      findUnique: async ({ where }: any) => store.commits.get(where.traceId) ?? null,
-    },
-    chainTransaction: {
-      findMany: async () => store.outbox,
-    },
-    trade: {
-      findFirst: async () => null,
     },
   };
   return { store, prisma };
@@ -100,17 +81,7 @@ function fakeReader(onChain: Array<{ id: bigint; agent: string; trace_hash: stri
 const pinOk = async () => ({ cid: 'QmPinned', hash: HASH });
 
 function deps(prisma: any, extra: Record<string, unknown> = {}) {
-  return {
-    prisma,
-    publisher: fakePublisher(),
-    reader: fakeReader(),
-    pin: pinOk,
-    dryRun: false,
-    maxAttempts: 5,
-    confirmTimeoutMs: 600_000,
-    existence: async () => ({ kind: 'ABSENT' as const, scanned: 0 }),
-    ...extra,
-  };
+  return { prisma, publisher: fakePublisher(), reader: fakeReader(), pin: pinOk, dryRun: false, maxAttempts: 5, confirmTimeoutMs: 600_000, ...extra };
 }
 
 const row = (store: Store): PublicationRow => ({ ...store.pubs.get('p1') });
@@ -206,52 +177,11 @@ test('on-chain duplicate found via market_trace_at is confirmed without publishi
     { id: 10n, agent: AGENT, trace_hash: HASH },
     { id: 11n, agent: 'GOTHERAGENT', trace_hash: 'ef'.repeat(32) },
   ]);
-  await processPublication(row(store), deps(prisma, {
-    publisher,
-    reader,
-    existence: async () => ({ kind: 'FOUND', onChainTraceId: 10n, via: 'scan' }),
-  }));
+  await processPublication(row(store), deps(prisma, { publisher, reader }));
   assert.equal(store.pubs.get('p1').status, 'CONFIRMED');
   assert.equal(store.traces.get('t1').onChainTraceId, 10n);
   assert.equal(store.traces.get('t1').verified, true);
   assert.equal(publisher.calls.length, 0, 'the same hash is never published twice');
-});
-
-test('reveal worker confirms an already-revealed commitment without resubmitting', async () => {
-  const { processPublication } = await load();
-  const { store, prisma } = makeDb({
-    onChainMarketId: 7n,
-    marketStatus: 'ACTIVE',
-    trace: { traceHash: HASH, ipfsCid: 'QmPinned' },
-    pub: { status: 'READY', mode: 'reveal' },
-    commit: { status: 'REVEALED', revealTraceId: 44n },
-  });
-  const publisher = fakePublisher();
-
-  await processPublication(row(store), deps(prisma, { publisher }));
-
-  assert.equal(store.pubs.get('p1').status, 'CONFIRMED');
-  assert.equal(store.traces.get('t1').onChainTraceId, 44n);
-  assert.equal(publisher.calls.length, 0);
-});
-
-test('reveal worker waits on an in-flight reveal outbox row', async () => {
-  const { processPublication } = await load();
-  const { store, prisma } = makeDb({
-    onChainMarketId: 7n,
-    marketStatus: 'ACTIVE',
-    trace: { traceHash: HASH, ipfsCid: 'QmPinned' },
-    pub: { status: 'READY', mode: 'reveal' },
-    commit: { status: 'COMMITTED', commitId: 12n, traceHash: HASH, salt: Buffer.from('encrypted'), saltKid: 'test-kek' },
-    outbox: [{ id: 'reveal-in-flight', status: 'SUBMITTED', returnValue: null }],
-  });
-  const publisher = fakePublisher();
-
-  await processPublication(row(store), deps(prisma, { publisher }));
-
-  assert.equal(store.pubs.get('p1').status, 'READY');
-  assert.equal(store.pubs.get('p1').lastError, 'REVEAL_IN_FLIGHT:reveal-in-flight');
-  assert.equal(publisher.calls.length, 0);
 });
 
 test('a submission the indexer never confirmed is re-checked on-chain before retrying', async () => {

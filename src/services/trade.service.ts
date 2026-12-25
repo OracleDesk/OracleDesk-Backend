@@ -4,7 +4,7 @@ import { logger } from '../lib/logger';
 import { AppError } from '../middlewares/error.middleware';
 import { AgentPausedError } from './agent-controls.service';
 import type { KellyResult, TradePayload, KellyInput } from '../types';
-import { agentBuy, commitTrace, getOnChainMarket, Outcomes, quoteBuy, wouldTripBreaker, ExpiredError } from './chain.service';
+import { agentBuy, getOnChainMarket, Outcomes, quoteBuy, wouldTripBreaker, ExpiredError } from './chain.service';
 import { boundsColumns, buyWithinLimit, deadlinePassed } from './trade-bounds';
 import { ChainPendingError, TransactionError } from './stellar/errors';
 
@@ -33,20 +33,15 @@ import {
   usdcFromNumber,
 } from '../lib/amounts';
 import { config } from '../config';
-import { supports } from './stellar/capabilities';
-import { prepareDocument } from './ipfs.service';
-import { newTraceSalt, persistableSalt, revealableSalt, traceCommitment } from '../lib/trace-commitment';
-import { agentSigner } from './stellar/clients';
 import { TREASURY_CAP_ERRORS } from './treasury-budget.service';
 import { ChainError } from './stellar/errors';
-import { checkFillDiscrepancies, resolveAgentTradeFill, type AgentTradeFill } from './agent-fill.service';
+import { checkFillDiscrepancies, resolveAgentTradeFill } from './agent-fill.service';
 
 // ─── Risk constants ───
 const MAX_CORRELATED_EXPOSURE  = 0.05;   // 5% total correlated exposure
 const MIN_EDGE_THRESHOLD       = 0.08;   // 8 percentage points minimum edge
 const MIN_LIQUIDITY_USD        = 500;    // $500 minimum market liquidity
 const AGENT_SLIPPAGE_BPS       = 100n;   // min_shares_out = quote − 1%
-type TradeDb = Pick<Prisma.TransactionClient, 'trade' | 'position' | 'reasoningTrace' | 'positionPredicate'>;
 
 /**
  * A bounded order (#245) whose limit or deadline can no longer be met, or
@@ -74,24 +69,9 @@ export { calculateKellySize } from './kelly';
  */
 export async function applyBuySuccess(
   tradeId: string,
-  fill: {
-    sharesOut: bigint;
-    collateralIn: bigint;
-    feeRaw: bigint;
-    txHash: string | null;
-    innerTxHash: string | null;
-    traceId?: string | null;
-    reserveYes?: bigint;
-    reserveNo?: bigint;
-    ledger?: number | null;
-    mismatch?: Record<string, unknown> | null;
-  },
-  db: TradeDb = prisma,
+  fill: { sharesOut: bigint; collateralIn: bigint; feeRaw: bigint; txHash: string | null; innerTxHash: string | null; traceId?: string | null },
 ): Promise<void> {
-  const trade = await db.trade.findUnique({
-    where: { id: tradeId },
-    select: { id: true, marketId: true, direction: true, amount: true, traceId: true },
-  });
+  const trade = await db.trade.findUnique({ where: { id: tradeId }, select: { id: true, marketId: true, direction: true, amount: true, traceId: true } });
   if (!trade) return;
   // The buy applied, so the trace now describes a real position (#448).
   if (trade.traceId) await markTraceExecuted(db, trade.traceId);
@@ -109,17 +89,17 @@ export async function applyBuySuccess(
       collateralRaw: bigintToDecimalString(fill.collateralIn),
       sharesRaw: bigintToDecimalString(fill.sharesOut),
       feeRaw: bigintToDecimalString(fill.feeRaw),
-      ...(fill.reserveYes != null ? { reserveYesRaw: bigintToDecimalString(fill.reserveYes) } : {}),
-      ...(fill.reserveNo != null ? { reserveNoRaw: bigintToDecimalString(fill.reserveNo) } : {}),
-      ...(fill.ledger != null ? { fillLedger: fill.ledger } : {}),
-      ...(fill.mismatch != null ? { fillMismatch: fill.mismatch as Prisma.InputJsonValue } : {}),
+      ...(fill.reserveYesRaw != null ? { reserveYesRaw: bigintToDecimalString(fill.reserveYesRaw) } : {}),
+      ...(fill.reserveNoRaw != null ? { reserveNoRaw: bigintToDecimalString(fill.reserveNoRaw) } : {}),
+      ...(fill.fillLedger != null ? { fillLedger: fill.fillLedger } : {}),
+      ...(fill.fillMismatch != null ? { fillMismatch: fill.fillMismatch as Prisma.InputJsonValue } : {}),
       ...(fillPriceBps === null ? {} : { fillPriceBps }),
     },
   });
   const existingPos = await db.position.findUnique({ where: { tradeId: trade.id }, select: { id: true } });
   if (existingPos) return;
   try {
-    const position = await db.position.create({
+    await db.position.create({
       data: {
         marketId: trade.marketId,
         tradeId: trade.id,
@@ -138,14 +118,14 @@ export async function applyBuySuccess(
       },
     });
     if (trade.traceId) {
-      await attachTracePredicatesToPosition(position.id, trade.traceId, db).catch((err) => {
+      await attachTracePredicatesToPosition(position.id, trade.traceId).catch((err) => {
         logger.warn({ err, positionId: position.id, traceId: trade.traceId }, 'Failed to attach trace predicates to position');
       });
     }
   } catch (err) {
     if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')) throw err;
     if (fill.traceId) {
-      await db.position.updateMany({ where: { tradeId, entryTraceId: null }, data: { entryTraceId: fill.traceId } });
+      await prisma.position.updateMany({ where: { tradeId, entryTraceId: null }, data: { entryTraceId: fill.traceId } });
     }
   }
 }
@@ -163,7 +143,6 @@ export async function handleTradeBuyOutcome(
   if (!tradeId) return;
 
   if (outcome.status !== 'SUCCESS') {
-    const errText = outcome.error ?? outcome.status;
     // EXPIRED rows the worker resolves were abandoned mid-rebuild or after a
     // crash: the envelope never landed, so the trade definitively failed.
     await ctx.tx.trade.updateMany({
@@ -185,48 +164,15 @@ export async function handleTradeBuyOutcome(
     return;
   }
 
-  const args = (row.args ?? {}) as {
-  market_id?: string;
-  collateral_in?: string;
-  feeRaw?: string;
-  traceId?: string;
-  };
-  const trade = await ctx.tx.trade.findUnique({
-  where: { id: tradeId },
-  select: { direction: true, market: { select: { onChainMarketId: true } } },
-  });
-  const eventFill = await resolveAgentTradeFill({
-  confirmedTx: outcome.confirmedTx,
-  txHashes: [outcome.txHash, row.landedHash, row.hash],
-  onChainMarketId: trade?.market.onChainMarketId ?? (args.market_id ? BigInt(args.market_id) : undefined),
-  isBuy: true,
-  outcome: trade?.direction === 'NO' ? 'No' : 'Yes',
-  });
-  const simulatedShares = outcome.value !== undefined
-  ? BigInt(String(outcome.value))
-  : BigInt(String(row.simulated ?? '0'));
-  const requestedCollateral = BigInt(args.collateral_in ?? '0');
-  const fillMismatch = eventFill
-  ? await checkFillDiscrepancies(eventFill, {
-      simulatedShares,
-      requestedCollateral,
-      refId: tradeId,
-      marketId: args.market_id ?? null,
-      kind: 'buy',
-    })
-  : null;
+  const args = (row.args ?? {}) as { collateral_in?: string; feeRaw?: string; traceId?: string };
   await applyBuySuccess(tradeId, {
-  sharesOut: eventFill?.shares ?? simulatedShares,
-  collateralIn: eventFill?.collateral ?? requestedCollateral,
+    sharesOut: eventFill ? eventFill.shares : (simulatedShares ?? 0n),
+    collateralIn: eventFill ? eventFill.collateral : (requestedCollateral ?? 0n),
     feeRaw: eventFill ? eventFill.fee : BigInt(args.feeRaw ?? '0'),
     txHash: outcome.txHash ?? row.landedHash ?? null,
     innerTxHash: row.hash,
     traceId: args.traceId ?? null,
-  reserveYes: eventFill?.reserveYes,
-  reserveNo: eventFill?.reserveNo,
-  ledger: eventFill?.ledger,
-  mismatch: fillMismatch,
-  }, ctx.tx);
+  });
 }
 
 registerHandler('trade.buy', handleTradeBuyOutcome);
@@ -302,113 +248,6 @@ export async function executeTrade(payload: TradePayload): Promise<{
     },
   });
 
-  let commitRevealPlanned = false;
-  if (config.TRACE_COMMIT_REVEAL_ENABLED && config.CHAIN_EXECUTION_MODE !== 'dry-run' &&
-      payload.traceId && payload.tracePayload && market.onChainMarketId !== null &&
-      supports('reasoningRegistry', 'commit_trace') && supports('reasoningRegistry', 'reveal_trace')) {
-    try {
-      const prepared = prepareDocument(payload.tracePayload, `oracledesk-trace-${payload.traceId}`);
-      let journal = await prisma.traceCommit.findUnique({ where: { traceId: payload.traceId } });
-      let salt: Buffer;
-      let submitCommit = false;
-      const alreadyOnChain = journal?.commitId !== null && journal?.commitId !== undefined;
-      if (journal && (journal.status !== 'FAILED' || alreadyOnChain)) {
-        if (journal.traceHash !== prepared.hash || !journal.salt || !journal.saltKid) {
-          throw new Error('stored trace commitment is incomplete or does not match the prepared payload');
-        }
-        salt = revealableSalt(Buffer.from(journal.salt), journal.saltKid);
-        const expected = traceCommitment(Buffer.from(prepared.hash, 'hex'), salt).toString('hex');
-        if (expected !== journal.commitment.toLowerCase()) throw new Error('stored trace commitment does not match its encrypted salt');
-        if (!alreadyOnChain && journal.status === 'PENDING_COMMIT') {
-          const attempts = await prisma.chainTransaction.findMany({
-            where: { kind: 'trace.commit', refId: payload.traceId },
-            select: { id: true, status: true },
-          });
-          const priorSuccess = attempts.some((attempt) => attempt.status === 'SUCCESS');
-          const priorInFlight = attempts.some((attempt) => ['BUILT', 'SIGNED', 'SUBMITTED', 'PENDING'].includes(attempt.status));
-          submitCommit = !priorSuccess && !priorInFlight;
-        }
-      } else {
-        salt = newTraceSalt();
-        const encrypted = persistableSalt(salt, payload.traceId);
-        const commitment = traceCommitment(Buffer.from(prepared.hash, 'hex'), salt).toString('hex');
-        journal = await prisma.traceCommit.upsert({
-          where: { traceId: payload.traceId },
-          create: {
-            traceId: payload.traceId,
-            traceHash: prepared.hash,
-            commitment,
-            salt: encrypted.bytes,
-            saltKid: encrypted.kid,
-            status: 'PENDING_COMMIT',
-          },
-          update: {
-            commitId: null,
-            revealTraceId: null,
-            revealDeadline: null,
-            missedAt: null,
-            outboxId: null,
-            traceHash: prepared.hash,
-            commitment,
-            salt: encrypted.bytes,
-            saltKid: encrypted.kid,
-            status: 'PENDING_COMMIT',
-          },
-        });
-        submitCommit = true;
-      }
-      await enqueueTracePublication({ traceId: payload.traceId, payload: payload.tracePayload,
-        action: tradeTraceAction(payload.direction), mode: 'reveal' }, { processNow: false });
-      commitRevealPlanned = true;
-      if (submitCommit) {
-        const action = { tag: 'Buy', values: undefined } as const;
-        const call = commitTrace({ agent: agentSigner().publicKey, market_id: market.onChainMarketId, action,
-          commitment: traceCommitment(Buffer.from(prepared.hash, 'hex'), salt), reveal_deadline_secs: BigInt(config.TRACE_REVEAL_DEADLINE_SECS) },
-          undefined, { kind: 'trace.commit', refId: payload.traceId });
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const completed = await Promise.race([
-          call.then((value) => ({ kind: 'done' as const, value })).catch((error) => ({ kind: 'error' as const, error })),
-          new Promise<{ kind: 'timeout' }>((resolve) => { timer = setTimeout(() => resolve({ kind: 'timeout' }), config.TRACE_COMMIT_WAIT_MS); }),
-        ]);
-        if (timer) clearTimeout(timer);
-        if (completed.kind === 'done' && completed.value.mode === 'live') {
-          await prisma.traceCommit.updateMany({
-            where: { traceId: payload.traceId, status: { not: 'REVEALED' } },
-            data: { commitId: completed.value.value, status: 'COMMITTED' },
-          });
-        } else if (completed.kind === 'error' && completed.error instanceof ChainPendingError) {
-          await prisma.traceCommit.updateMany({
-            where: { traceId: payload.traceId },
-            data: { status: 'PENDING_COMMIT', outboxId: completed.error.outboxId ?? null },
-          });
-          logger.warn({ traceId: payload.traceId, outboxId: completed.error.outboxId }, 'Trace commit is pending confirmation; reveal remains queued');
-        } else if (completed.kind === 'error' || (completed.kind === 'done' && completed.value.mode !== 'live')) {
-          commitRevealPlanned = false;
-          await prisma.traceCommit.updateMany({
-            where: { traceId: payload.traceId, commitId: null },
-            data: { status: 'FAILED' },
-          });
-          logger.warn({ traceId: payload.traceId, reason: completed.kind }, 'TRACE_COMMIT_SKIPPED; trade continues without commit/reveal');
-        } else {
-          logger.warn({ traceId: payload.traceId }, 'Trace commit confirmation timed out; reveal remains queued');
-        }
-      }
-    } catch (err) {
-      commitRevealPlanned = false;
-      if (payload.traceId) {
-        try {
-          await prisma.traceCommit.updateMany({
-            where: { traceId: payload.traceId, commitId: null },
-            data: { status: 'FAILED' },
-          });
-        } catch (persistError) {
-          logger.error({ traceId: payload.traceId, err: persistError }, 'Failed to record skipped trace commitment');
-        }
-      }
-      logger.warn({ traceId: payload.traceId, err }, 'TRACE_COMMIT_SKIPPED; trade continues without commit/reveal');
-    }
-  }
-
   // ── Step 3: Attempt on-chain execution with safe rebuild on EXPIRED ──
   let txHash: string | null = null;
   let dryRun = false;
@@ -436,11 +275,6 @@ export async function executeTrade(payload: TradePayload): Promise<{
           txHash: err.txHash,
           outboxId: err.outboxId,
         });
-        if (commitRevealPlanned && payload.traceId && payload.tracePayload) {
-          await enqueueTracePublication({ traceId: payload.traceId, payload: payload.tracePayload,
-            action: tradeTraceAction(payload.direction), mode: 'reveal' }).catch((publicationError) =>
-            logger.warn({ traceId: payload.traceId, publicationError }, 'Committed trace reveal waits for trade recovery'));
-        }
         return { trade: { ...trade, status: 'PENDING' }, position: null };
       }
 
@@ -546,10 +380,6 @@ export async function executeTrade(payload: TradePayload): Promise<{
             error: String(err),
           },
         );
-        if (commitRevealPlanned && payload.traceId && payload.tracePayload) {
-          await enqueueTracePublication({ traceId: payload.traceId, payload: payload.tracePayload, action: tradeTraceAction(payload.direction), mode: 'reveal' }).catch((publicationError) =>
-            logger.error({ traceId: payload.traceId, publicationError }, 'Failed to queue abandoned committed trace reveal'));
-        }
       } else {
         await prisma.trade.update({
           where: { id: trade.id },
@@ -600,7 +430,6 @@ export async function executeTrade(payload: TradePayload): Promise<{
         traceId: payload.traceId,
         payload: payload.tracePayload,
         action: tradeTraceAction(payload.direction),
-        mode: commitRevealPlanned ? 'reveal' : 'publish',
       });
     } catch (err) {
       logger.error({ err, traceId: payload.traceId }, 'Failed to queue trade trace publication');

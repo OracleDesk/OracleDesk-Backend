@@ -14,19 +14,20 @@ datasource db {
 
 // ─────────────────────────── ENUMS ───────────────────────────
 
+/// Lifecycle of the seed written to a market row (#452): only RESERVED (in flight) and COMMITTED seeds count against the budget.
+enum SeedState {
+  RESERVED
+  COMMITTED
+  RELEASED
+  SIMULATED
+}
+
 enum MarketStatus {
   PENDING
   ACTIVE
   RESOLVING
   RESOLVED
   CANCELLED
-}
-
-enum ResolutionScheme {
-  LEGACY
-  V2
-  SCALED
-  TWAP
 }
 
 enum MarketCategory {
@@ -66,7 +67,6 @@ enum CopyTradeStatus {
   FAILED
   CANCELLED
   EXPIRED
-  UNVERIFIED
 }
 
 enum PositionStatus {
@@ -167,8 +167,6 @@ enum TraceAuditStatus {
   /// Our trace hash was published on-chain by an agent that is not ours (#488).
   FOREIGN_COPY
   ARCHIVED
-  FOREIGN_RUNTIME
-  SCHEMA_INVALID
 }
 
 /// Governance verdict returned by reasoning-registry `trace_verdict` (#306).
@@ -238,7 +236,6 @@ enum FinalitySource {
 model Market {
   id                   String                      @id @default(uuid())
   question             String
-  dedupTokens          String[]                    @default([])
   category             MarketCategory
   status               MarketStatus                @default(PENDING)
   settlementCurrency   SettlementCurrency          @default(USDC)
@@ -267,6 +264,11 @@ model Market {
   /// CHECK: markets_seed_amount_raw_digits (seedAmountRaw IS NULL OR digits only)
   /// Seed liquidity in 7-decimal USDC base units.
   seedAmountRaw        String?
+  /// Null for legacy rows; see SeedState.
+  seedState            SeedState?
+  seedReleasedAt       DateTime?                   @db.Timestamptz(3)
+  /// Ledger close time of the creation transaction that moved the seed (#454); null until it lands.
+  seededAt             DateTime?                   @db.Timestamptz(3)
   /// CHECK: markets_question_hash_format (questionHash IS NULL OR 64 hex chars)
   /// sha256 (hex) of the canonical question JSON pinned at metaUri.
   questionHash         String?
@@ -276,7 +278,6 @@ model Market {
   resolutionHash       String?
   /// Revealed preimage of resolutionHash, kept so it can be registered with the resolver.
   resolutionSpec       Json?
-  resolverPolicy       Json?
   /// Seed policy inputs, bounds, binding constraint and expected LP loss (#82).
   seedPolicy           Json?
   /// Highest ledger whose chain state this row reflects; guards writes from the indexer and the reconciler (#83).
@@ -317,6 +318,7 @@ model Market {
   @@index([settlementCurrency])
   @@index([resolvedAt])
   @@index([lastReconciledAt])
+  @@index([status, seedState])
   @@index([resolutionSpec], type: Gin)
   @@map("markets")
 }
@@ -419,8 +421,6 @@ model MarketGenerationRun {
   nextAttemptAt DateTime?
   lockedBy      String?
   lockedUntil   DateTime?
-  fence         Int                @default(0)
-  cycleId       String?
   inputs        Json?
   outputs       Json               @default("{}")
   marketId      String?            @unique
@@ -432,24 +432,6 @@ model MarketGenerationRun {
 
   @@index([state, nextAttemptAt])
   @@map("market_generation_runs")
-}
-
-model MarketReservation {
-  id              String   @id
-  cycleId         String
-  question        String
-  questionKey     String
-  category        MarketCategory
-  expiryTimestamp DateTime
-  embeddingModel  String?
-  embeddingVector Json?
-  status          String
-  marketId        String?  @unique
-  leaseUntil      DateTime
-  createdAt       DateTime @default(now())
-
-  @@index([status, leaseUntil])
-  @@map("market_reservations")
 }
 
 /// Individual trade executed by the Trader Agent
@@ -682,7 +664,7 @@ model AgentControl {
   scope       AgentControlScope @id
   paused      Boolean           @default(false)
   reason      String?
-  /// operator | drawdown | chain_paused | failure_breaker | resolution_auto
+  /// operator | drawdown | chain_paused | failure_breaker
   source      String?
   pausedUntil DateTime?
   /// Wallet address or 'system'.
@@ -742,8 +724,6 @@ model ReasoningTrace {
   hedgePredicates      Json?
   /// TraceProvenance embedded in the pinned payload (#66). Null for older traces.
   provenance           Json?
-  schemaFamily         String?
-  schemaVersion        Int?
   agentWallet          String?
   signature            String?
   ipfsCid              String?
@@ -898,8 +878,6 @@ model CopyTrade {
   confirmedAt          DateTime?
   failureCode          String?
   verificationAttempts Int             @default(0)
-  notifiedAt           DateTime?
-  sweepLeaseUntil      DateTime?
   expiresAt            DateTime?
   createdAt            DateTime        @default(now())
   updatedAt            DateTime        @updatedAt
@@ -1179,7 +1157,6 @@ model ChainEvent {
   @@index([ledger])
   @@index([txHash])
   @@index([published, ledger])
-  /// Expression indexes for trace existence checks are created in migration 20261220110000_trace_event_lookup.
   @@map("chain_events")
 }
 
@@ -1236,13 +1213,10 @@ model PaymentClaim {
   amountRaw            String
   paymentEventId       String?
   x402SettlementTxHash String?
-  claimVersion         Int                 @default(1)
-  legacyResolved       Boolean             @default(false)
   createdAt            DateTime            @default(now()) @db.Timestamptz(3)
 
   @@unique([txHash, opIndex, eventIndex])
   @@index([txHash])
-  @@index([txHash, opIndex, claimVersion])
   @@index([userId])
   @@map("payment_claims")
 }
@@ -1439,8 +1413,6 @@ model TraceAudit {
   onChainHash     String?
   computedHash    String?
   status          TraceAuditStatus
-  schemaFamily    String?
-  schemaVersion   Int?
   detail          Json?
   runId           String
   checkedAt       DateTime         @default(now())
@@ -1482,7 +1454,6 @@ enum TracePublicationStatus {
   SUBMITTED
   CONFIRMED
   FAILED
-  ABANDONED
 }
 
 /// Durable queue row: one per trace that should be published to
@@ -1502,42 +1473,13 @@ model TracePublication {
   /// Trace id returned by the publish_trace write, used to re-check chain state.
   submittedTraceId BigInt?
   confirmedAt      DateTime?
-  marketWaitSince  DateTime?               @db.Timestamptz(3)
-  failedAt         DateTime?               @db.Timestamptz(3)
-  requeueCount     Int                     @default(0)
-  resolvedBy       String?
-  resolution       String?
   createdAt        DateTime               @default(now())
   updatedAt        DateTime               @updatedAt
 
   trace ReasoningTrace @relation(fields: [traceId], references: [id], onDelete: Cascade)
 
   @@index([status, nextAttemptAt])
-  @@index([status, failedAt])
   @@map("trace_publications")
-}
-
-/// Durable pre-trade registry commitment (#538). Salt is secret until reveal.
-model TraceCommit {
-  id             String   @id @default(uuid())
-  traceId        String?  @unique
-  commitId       BigInt?  @unique
-  traceHash      String?  @db.Char(64)
-  commitment     String   @db.Char(64)
-  salt           Bytes?
-  saltKid        String?
-  revealDeadline BigInt?
-  status         String
-  revealTraceId  BigInt?
-  missedAt       DateTime?
-  outboxId       String?
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-
-  trace ReasoningTrace? @relation(fields: [traceId], references: [id], onDelete: Cascade)
-
-  @@index([status, revealDeadline])
-  @@map("trace_commits")
 }
 
 /// Idempotency-Key records for state-changing endpoints (#123). One row per
@@ -1897,8 +1839,6 @@ model PaymentIntent {
   token                String
   memo                 String              @unique
   nonce                String              @unique
-  muxedId              String?             @unique
-  muxedRecipient       String?
   txHash               String?             @unique
   subscriptionId       String?             @unique
   paymentEventId       String?             @unique
@@ -2004,40 +1944,6 @@ model DisputeReview {
   @@index([verdict])
   @@index([onChainMarketId])
   @@map("dispute_reviews")
-}
-
-/// Durable single-vote journal for automatic signer approval (#533).
-model ResolutionVote {
-  id              String   @id @default(uuid())
-  onChainMarketId BigInt
-  signer          String
-  outcome         String
-  status          String   // INTENT | SENT | CONFIRMED | FAILED
-  confidence      Float
-  evidenceHash    String
-  evidence        Json?
-  evidenceCid     String?
-  outboxId        String?
-  decidedAtLedger Int
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-
-  @@unique([onChainMarketId, signer])
-  @@map("resolution_votes")
-}
-
-model ResolutionApprovalDecision {
-  id              String   @id @default(uuid())
-  onChainMarketId BigInt
-  action          String
-  reason          String?
-  decision        Json
-  inputsHash      String
-  ledger          Int
-  createdAt       DateTime @default(now())
-
-  @@index([onChainMarketId, createdAt])
-  @@map("resolution_approval_decisions")
 }
 
 /// One alert sent (or attempted) for a subject, deduplicated by `dedupeKey`.

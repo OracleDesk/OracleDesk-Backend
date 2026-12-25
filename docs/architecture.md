@@ -189,6 +189,7 @@ To allow concurrent writes by autonomous agent workers without sequence collisio
    - Enforces pin reuse: if `market.questionHash` and `market.metaUri` are already populated, reuses them (`reusedPin: true`) without invoking IPFS pinning or transport.
    - If not yet pinned, pins the canonical JSON document to IPFS once (`ipfs://${cid}`) and persists `questionHash`, `metaUri`, `resolutionHash`, `resolutionSpec`, and `seedAmountRaw` using an atomic conditional update (`where: { id, questionHash: null }`). If a concurrent worker persisted first, the row is re-read and verified.
    - Reuses any stored `seedAmountRaw` across retries so `readSeedBudget` accounting invariants are strictly preserved.
+   - Seed accounting: `seedState` (`RESERVED` → `COMMITTED`, or `SIMULATED` in dry-run) keeps simulated seeds out of the unresolved-seed cap, and `seededAt` records the ledger close time of the landed creation. The daily market-maker share is windowed by `seededAt >= DailyUsage.day_start` (the treasury's own window), falling back to `createdAt` only for rows linked before `seededAt` existed.
    - Persistence occurs in both live and dry-run modes, ensuring dry-run markets commit to verifiable hashes.
 
 2. **Phase 2: Chain Submission (`submitMarketCreation`)**:
@@ -240,12 +241,6 @@ threshold and finalises market-core directly.
 - **Exact threshold**: `toFixedPoint(human, decimals)` uses string arithmetic
   (never `parseFloat`) and rejects excess precision rather than rounding, since
   a wrongly-scaled threshold silently flips outcomes.
-- **Scaled commitment scheme**: `PRICE_SPEC_SCHEME=scaled` (default) stores the
-  proposal's own decimal precision in `price_scaled` and commits the binding
-  encoded `ScaledPriceConfig`. The market persists `resolutionScheme`; old rows
-  default to `LEGACY` and continue using `register_price_spec`. The verifier
-  reads `PriceResolutionScaled` beside `PriceResolutionV2` when available and
-  checks the emitted scale and outcome before comparing close-time feed data.
 - **Deterministic text**: `renderPriceQuestion()` renders the question from the
   structured fields, and that rendering replaces the LLM text for price markets,
   so the human question and the committed spec cannot disagree. The pinned
@@ -403,13 +398,12 @@ verify or confirm our trace. Historical repair is run with
 |---|---|
 | `AWAITING_PIN` | Pin the stored payload. A missing Pinata config parks the row for an hour; other pin errors retry. |
 | `AWAITING_MARKET` | Wait for `Market.onChainMarketId` (re-checked every 5 min, not counted as an attempt). A `CANCELLED` market fails the row with `MARKET_CANCELLED`. |
-| `READY` | Never publish twice: check prior outbox attempts, indexed `TracePublished` events by hash, then only the unindexed registry tail. Every positive is confirmed against the registry. In-flight attempts or uncertain indexer coverage park the row; `publish_trace` runs only after a confident `ABSENT`. |
+| `READY` | Never publish twice: a trace already linked by the indexer, or the same agent + `trace_hash` among the market's 10 newest registry traces (`market_trace_at`), is confirmed without a write. Otherwise `publish_trace` is called once. |
 | `SUBMITTED` | Waiting for the indexer. After `TRACE_CONFIRM_TIMEOUT_MS` the submitted trace id is re-read on-chain before any retry, so a landed transaction isn't repeated. |
 | `CONFIRMED` | Set by the indexer's `TracePublished` event (matching `trace_hash`) or by the chain checks above. |
 | `FAILED` | `AgentNotRegistered` / `EmptyAction` / `EmptyCid`, a voided market, or `TRACE_PUBLISH_MAX_ATTEMPTS` reached. `lastError` says which. |
-| `ABANDONED` | An operator explicitly closed a failed publication with a recorded reason. |
 
-Transient errors retry with backoff `min(2^attempts × 30 s, 1 h)`. Market wait polling backs off to `TRACE_MARKET_WAIT_MAX_INTERVAL_MS`; only a market classified `NEVER_SUBMITTED` can fail with `MARKET_NEVER_LANDED`, while ambiguous submitted attempts continue waiting. Operators can inspect and requeue failed publications at `/admin/trace-publications`; requeues re-enter the worker before duplicate checks, and explicit abandonment is terminal. See `docs/runbooks/trace-publication-dlq.md`. Rows are claimed with `FOR UPDATE SKIP LOCKED` and leased, and chain calls run after the claim commits, so several processes can run the worker. `verified` is set only by indexer confirmation (or the duplicate checks, which read the same on-chain record) and by `POST /traces/verify`; dry-run never confirms a row or sets `verified`. The creation trace is pinned with `onChainMarketId: null` when its market is still pending and is **not** re-pinned later: that would change `trace_hash`; the `market_id` argument of `publish_trace` provides the link. Action strings live in `src/lib/trace-actions.ts`.
+Transient errors retry with backoff `min(2^attempts × 30 s, 1 h)`. Rows are claimed with `FOR UPDATE SKIP LOCKED` and leased, and chain calls run after the claim commits, so several processes can run the worker. `verified` is set only by indexer confirmation (or the duplicate checks, which read the same on-chain record) and by `POST /traces/verify`; dry-run never confirms a row or sets `verified`. The creation trace is pinned with `onChainMarketId: null` when its market is still pending and is **not** re-pinned later: that would change `trace_hash`; the `market_id` argument of `publish_trace` provides the link. Action strings live in `src/lib/trace-actions.ts`.
 
 ### LLM provenance (#66)
 
@@ -519,7 +513,7 @@ Outcomes are decided on-chain by the resolver contract. The backend only reads `
 
 Markets created with a `signers` spec commit to an m-of-n signer set. `signer-portal.service.ts` serves the people in that set; it coordinates and never holds a signer key.
 
-- **Authority is the committed spec, not the environment.** `RESOLUTION_SIGNERS` can change after a market exists, so membership is read from `Market.resolutionSpec`, and that JSON is trusted only after its persisted `resolutionScheme`-specific commitment re-hashes to `Market.resolutionHash` and to the market's on-chain `resolution_hash`. Any mismatch is `409 SPEC_MISMATCH`.
+- **Authority is the committed spec, not the environment.** `RESOLUTION_SIGNERS` can change after a market exists, so membership is read from `Market.resolutionSpec`, and that JSON is trusted only after it re-hashes (`resolutionHash()`) to `Market.resolutionHash` and to the market's on-chain `resolution_hash`. Any mismatch is `409 SPEC_MISMATCH`.
 - **Prepare** builds `resolver.attest` with a client whose `publicKey` is the signer and which has no signer callback, so the signer is the transaction source and source-account auth satisfies `signer.require_auth()`. The transaction is simulated, must need no other signers, carries time bounds, and is stored with its hash in `signer_attestations`.
 - **Submit** parses the signed envelope, requires its hash to equal the prepared hash (signatures do not change a hash, a different transaction or network does), checks expiry, verifies the wallet's signature, claims the row (`PREPARED` → `SUBMITTED`) so a double submit broadcasts once, then polls for the result.
 - **Counts are api-observed.** The resolver emits no per-attestation event and has no count view, so progress counts only attestations confirmed through this API. The proposal comes from the indexed `ResolutionProposed` event, and a proposal the observed counts cannot explain is reported as `attestationsOutsideApi`.
@@ -694,26 +688,6 @@ Resolution-class findings are deferred while the indexer cursor trails the obser
 **Repairs** run only with `MONEY_AUDIT_AUTO_REPAIR=true` on a non-dry run, and only re-run the existing idempotent functions after re-reading the row outside the snapshot and confirming it is still eligible and not in flight. A repair that declines is recorded `REPORTED` with `evidence.repair = "SKIPPED"`.
 
 **Fingerprints and alerts.** `fingerprint = sha256(invariant | subjectId | evidence-core)` carries a finding across runs (`firstSeenRunId`). A finding whose fingerprint was acknowledged is recorded `ACKED` and not re-alerted. A `CRITICAL` finding is sent once per new fingerprint to the `sinksFromConfig()` alert sinks (level `CRITICAL`) and logged as a `MONEY_AUDIT_FINDING` agent log (`TRADER`, `ERROR`). Runs and findings persist in `money_audit_runs` / `money_audit_findings`; the admin endpoints are in [api.md](api.md).
-
-### Payment invariants (#435)
-
-`services/money-audit/payment-invariants.ts` adds nine invariants over `payment_events`, `subscriptions`, `payment_claims`, `receipts`, `allowance_charges`, `refunds` and `x402_settlements`, appended to `INVARIANTS` and read from the same `REPEATABLE READ` snapshot as the rest (`prismaSnapshot`'s new `confirmedPaymentEvents`/`activeSubscriptionsWithoutConfirmedEvent`/`staleReservedCharges`/`x402Settlements`/`orphanedClaims` methods — `allowance_charges` has no Prisma delegate yet (#425), so it is read with raw SQL like everything else here). Every amount comparison is `bigint` from `amountRaw` strings; the `amount` Float mirror is never read.
-
-| Invariant | Severity | Check | Repair |
-| --- | --- | --- | --- |
-| `PAYMENT_CLAIMS_SUM_MISMATCH` | HIGH | a `CONFIRMED` event's non-`REFUND` claims don't sum to `amountRaw`; a `REFUNDED` event with no `REFUND` claim or no `CONFIRMED` refund row | — |
-| `PAYMENT_EVENT_WITHOUT_CLAIM` | HIGH | `CONFIRMED` event at/after `MONEY_AUDIT_CLAIMS_SINCE_LEDGER` with no claim row at all | — |
-| `PAYMENT_EVENT_WITHOUT_SUBSCRIPTION` | CRITICAL | `CONFIRMED` `DAILY_PASS`/`PER_TRACE` event with no subscription for its `txHash` — paid, got nothing | — |
-| `SUBSCRIPTION_WITHOUT_PAYMENT` | CRITICAL | `ACTIVE` subscription with a `txHash` and no `CONFIRMED` event — access granted without payment | — |
-| `PAYMENT_WITHOUT_RECEIPT` | MEDIUM | `CONFIRMED` event at/after `MONEY_AUDIT_RECEIPTS_SINCE_LEDGER` with no `Receipt` | re-issues the receipt from stored columns, no RPC |
-| `ALLOWANCE_CHARGE_MISMATCH` | MEDIUM | `DAILY_PASS`/`PER_TRACE` event with no `COMMITTED` allowance charge for its `txHash`, or a differing amount | — |
-| `ALLOWANCE_RESERVATION_STALE` | MEDIUM | `RESERVED` charge whose `expiresAt` passed more than `MONEY_AUDIT_GRACE_MS` ago | — |
-| `X402_SETTLEMENT_UNRECORDED` | HIGH | `x402_settlements` row stuck `RECEIVED`, or `RECORDED` with no `X402_SETTLEMENT` claim | — |
-| `CLAIM_ORPHANED` | HIGH | a non-`REFUND`/`BACKFILL` claim with neither a matching event nor an x402 settlement | — |
-
-**Cut-over and scan window.** Rows before `MONEY_AUDIT_CLAIMS_SINCE_LEDGER` / `MONEY_AUDIT_RECEIPTS_SINCE_LEDGER` (or with `ledger IS NULL`) predate claims (#312) / receipts (#313) and are treated as legacy, not drift, for (b) and (e) only — the money-correctness invariants (a), (c), (d) always apply. `confirmedPaymentEvents` scans `MONEY_AUDIT_PAYMENT_LOOKBACK_DAYS` back by default; `MoneyAuditOptions.paymentFullScan` does an occasional unbounded scan.
-
-**The only repair.** `issueMissingReceipt` re-reads the event and its subscription inside a fresh transaction, rebuilds the `VerifiedTransfer` shape `issueReceiptInTx` needs from stored columns (never the RPC), and relies on the receipts table's unique `paymentEventId` to fail a concurrent repair safely. No repair here ever creates or updates a `Subscription`, `PaymentClaim` or `allowance_charges` row — repairs never grant access, only paperwork.
 
 ## Market correlations (#80)
 

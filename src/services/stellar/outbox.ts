@@ -37,8 +37,6 @@ import type { Prisma } from '@prisma/client';
 import { config } from '../../config';
 import { getChainCache } from '../../lib/chain-cache';
 import { logger } from '../../lib/logger';
-import { withCallerClass } from '../../lib/context';
-import { withTimeout } from '../../lib/resilience';
 import {
   acquireLease,
   assertLeaseHeld,
@@ -65,25 +63,11 @@ import type { OperationClass } from './fees';
 import { decideExpiry, type ExpiryDecision } from './timebounds';
 import { classifyFailure } from './failures';
 import { readRpcSequence, withSourceAccount } from './sequence';
-import { tagsForWrite } from './write-tags';
 
 export type OutboxStatus = 'BUILT' | 'SIGNED' | 'SUBMITTED' | 'PENDING' | 'SUCCESS' | 'FAILED' | 'EXPIRED';
 
 export const TERMINAL_STATUSES: readonly OutboxStatus[] = ['SUCCESS', 'FAILED', 'EXPIRED'];
 const IN_FLIGHT: readonly OutboxStatus[] = ['BUILT', 'SIGNED', 'SUBMITTED', 'PENDING'];
-const rowWriteIntents = new Map<string, string>();
-
-function rowArgsObject(args: unknown): Record<string, unknown> {
-  return args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
-}
-
-async function refreshWriteIntentForRow(row: ChainTransactionRow): Promise<void> {
-  if (!row.method) return;
-  const old = rowWriteIntents.get(row.id);
-  if (old) await getChainCache().endWrite(old).catch(() => undefined);
-  const tags = tagsForWrite(row.method, rowArgsObject(row.args));
-  if (tags.length) rowWriteIntents.set(row.id, await getChainCache().beginWrite(tags, config.OUTBOX_INLINE_WAIT_MS + 30_000));
-}
 
 /** How long a BUILT/SIGNED row may sit before recovery treats it as crashed. */
 export const SIGNED_GRACE_MS = 30_000;
@@ -289,6 +273,7 @@ export interface CompletionOutcome {
   error?: string | null;
   /** Full GetTransactionResponse when available, so handlers can read events without re-fetching. */
   confirmedTx?: unknown;
+  ledger?: number | null;
 }
 
 export interface CompletionContext {
@@ -312,8 +297,6 @@ export const DOMAIN_KINDS: ReadonlySet<string> = new Set([
   'trade.buy',
   'trade.sell',
   'trace.publish',
-  'trace.commit',
-  'trace.reveal',
   'resolver.price_spec',
   'resolver.resolve_price',
   'resolver.signer_spec',
@@ -980,7 +963,7 @@ export async function recoverRow(
       const value = parseReturnValue(row, anyResp.returnValue);
       const moved = await completeOutboxRow(
         row,
-        { status: 'SUCCESS', value, txHash: landed.hash, confirmedTx: landed.resp },
+        { status: 'SUCCESS', value, txHash: landed.hash },
         {
           transition: {
             from: [...IN_FLIGHT],

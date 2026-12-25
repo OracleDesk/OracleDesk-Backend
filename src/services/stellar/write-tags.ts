@@ -11,14 +11,11 @@ export type WriteTagMethod =
   | 'agent_sell'
   | 'agent_create_market'
   | 'register_price_spec'
-  | 'register_scaled_price_spec'
   | 'register_signer_spec'
   | 'resolve_price'
   | 'attest'
   | 'finalize_signers'
-  | 'publish_trace'
-  | 'commit_trace'
-  | 'reveal_trace';
+  | 'publish_trace';
 
 /**
  * Mapping from `setChainOverrides` / `chain.service` write function names to
@@ -30,14 +27,11 @@ export const WRITE_OVERRIDE_TO_METHOD: Record<string, WriteTagMethod> = {
   agentSell: 'agent_sell',
   agentCreateMarket: 'agent_create_market',
   registerPriceSpec: 'register_price_spec',
-  registerScaledPriceSpec: 'register_scaled_price_spec',
   registerSignerSpec: 'register_signer_spec',
   resolvePrice: 'resolve_price',
   attest: 'attest',
   finalizeSigners: 'finalize_signers',
   publishTrace: 'publish_trace',
-  commitTrace: 'commit_trace',
-  revealTrace: 'reveal_trace',
 };
 
 function idString(raw: unknown): string | null {
@@ -83,7 +77,6 @@ export function tagsForWrite(
       break;
     }
     case 'register_price_spec':
-    case 'register_scaled_price_spec':
     case 'register_signer_spec':
     case 'resolve_price':
     case 'attest':
@@ -94,8 +87,6 @@ export function tagsForWrite(
       break;
     }
     case 'publish_trace':
-    case 'commit_trace':
-    case 'reveal_trace':
     default:
       break;
   }

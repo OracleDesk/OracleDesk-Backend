@@ -94,6 +94,12 @@ the same key on every retry of it.
 | `POST /x402/allowance/reserve`, `/commit`, `/release` | **required** (service calls, scope `anon`) |
 | `POST /auth/challenge`, `POST /auth/verify` | not supported (the handshake is single-use, and `/auth/verify` returns a JWT that is never stored) |
 
+**Admin mutations** (every non-GET route under `/admin`) take an `Idempotency-Key` too. The middleware order is
+permission → step-up → idempotency, so a replay never bypasses a permission or step-up check, and keys are scoped by the
+admin's wallet address. `ADMIN_IDEMPOTENCY_MODE=warn` (default) logs a missing key; `require` rejects it with 400
+`IDEMPOTENCY_KEY_REQUIRED`. Pause, resume, dispute ack/cancel-tx/void-tx, trace-audit run, reconciliation run and risk
+portfolio run now require step-up.
+
 - **Format:** 1–255 printable ASCII characters. A UUID (`crypto.randomUUID()`) is recommended.
 - **Scope:** `(user, method, route template, key)`. The same key from another user or on another route never collides.
 - **TTL:** 24 h. Expired keys are purged hourly.
@@ -127,35 +133,6 @@ useMutation({
   retry: 3,                                  // retries reuse the same key
 });
 ```
-
-## Session transports (#390)
-
-Two credential transports are accepted: a bearer `Authorization: Bearer <jwt>`
-header (unchanged), and an httpOnly cookie, `od_session`, set by `/auth/verify`
-or `/auth/contract/verify` when the request carries `X-Session-Mode: cookie`.
-A present `Authorization` header always wins; the cookie is read only when it
-is absent — a malformed or expired bearer token is an error, never a silent
-fallback to the cookie.
-
-Cookie-authenticated, non-safe (`POST`/`PUT`/`PATCH`/`DELETE`) requests must
-carry `X-CSRF-Token` equal to the readable `od_csrf` cookie, which is an
-HMAC bound to the session's `sid`; otherwise the request is rejected with
-`403 CSRF_INVALID`. Bearer-authenticated requests are exempt — the token is
-never sent ambiently by the browser, so there is nothing for a cross-site page
-to ride.
-
-- `GET /auth/session` → `{ userId, walletAddress, expiresAt }` from either
-  transport. `401 UNAUTHORIZED` when neither is present.
-- `POST /auth/upgrade` (bearer only) → migrates a bearer session to cookies,
-  sets `od_session`/`od_csrf`, and revokes the old session id. Returns
-  `400 UPGRADE_REQUIRES_BEARER` if called with a cookie, `401 UNAUTHORIZED`
-  (never 404) for an invalid/expired bearer token.
-- `POST /auth/logout` → revokes the current session id (if any) and clears
-  both cookies. Always `204`, even for an already-expired token.
-
-SEP-7 wallet callbacks (`/sep7/*`) and the HMAC-signed `/api/v1/x402/allowance/*`
-service routes never accept the cookie; a request to those routes that carries
-`od_session` is rejected.
 
 ## Endpoints
 
@@ -1984,6 +1961,13 @@ user's sockets on every instance through the socket.io Redis Streams adapter
 `EVENT_BUS_ENABLED=false` there is no adapter and an event reaches only sockets
 connected to the instance that emitted it.
 
+**Split process roles.** With `PROCESS_ROLE=worker` or `indexer` there are no
+sockets in the process; it publishes private events to the same adapter stream
+and the `api` pod holding the user's socket delivers them. This needs
+`EVENT_BUS_ENABLED=true`. Delivery is best-effort: nothing is stored, so a user
+who is offline does not receive the event later. Private events never go on the
+public event bus.
+
 ### Private events
 
 Sent only to the owner's room, never broadcast, and never contain another
@@ -2048,6 +2032,13 @@ and sign it in their own wallet.
   },
   "instructions": "Review and sign market_core.sell in the follower wallet. This quote may change before submission."
 }
+```
+
+#### `PREMIUM_DEVICE_EVICTED`
+When a premium session device is revoked. `label` may be null.
+
+```json
+{ "deviceId": "string", "label": "string | null" }
 ```
 
 ### Public events
@@ -2216,35 +2207,6 @@ Served with `Content-Type: application/schema+json` and `Cache-Control: public, 
 
 ---
 
-## Entitlement tokens (#437)
-
-`X-OracleDesk-Entitlement: <jws>` on `GET /traces/:id` presents a short-lived
-token minted by `POST /traces/:id/unlock`. Every issued token is persisted
-against its subscription; `GET /traces/:id` grants entitlement access only
-through `verifyTraceEntitlement`, which:
-
-- rejects a revoked token (`REVOKED`), an unpersisted one (`UNKNOWN_TOKEN`,
-  which also covers tokens issued before this change), or one whose backing
-  subscription is no longer `ACTIVE` and in window (`SUBSCRIPTION_INACTIVE`);
-- rejects a token whose `sub` claim does not match the logged-in caller
-  (`SUBJECT_MISMATCH`) — a token pasted into a script or shared with another
-  logged-in user never grants that user access;
-- for bearer-only use (no logged-in caller), accepts the token only while
-  its subscription is still active.
-
-A denial sets `X-OracleDesk-Entitlement-Status: <reason>` on the response so
-clients can drop dead tokens; it never appears in the body, and a presented
-but invalid token never upgrades access above what the caller's own session
-already has. A bearer-only entitled read is never shared-cacheable.
-
-Revocation: `revokeSubscriptionEntitlements()` sets `revokedAt` on every live
-token row for a subscription (the durable control) and best-effort mirrors
-it into a Redis fast-path store with a TTL from the token's own expiry — a
-Redis outage still denies access through the row check. It runs whenever a
-subscription leaves `ACTIVE` via `expireStaleSubscriptions`, and from
-`POST /admin/subscriptions/:id/revoke` (`refund.approve` + step-up),
-which also flips the subscription to `REVOKED`.
-
 ## Confidential Trace Key Release
 
 #### `GET /traces/:id/key` (auth, active subscription required)
@@ -2274,10 +2236,10 @@ Permission `markets.generate`. The full run: `state`, `attempts`, `nextAttemptAt
 Permission `markets.generate` + step-up. Starts an admin-triggered saga run in the background. 202 `{ runId }`.
 
 #### `POST /admin/generation-runs/:id/cancel`
-Permission `markets.generate` + step-up. Body: `{ reason? }`. Allowed while the run (or, for `NEEDS_ATTENTION`, its failed step) is before `MARKET_PERSISTED`, i.e. before anything is pinned or submitted. A linked `PENDING` market is set to `CANCELLED`; an uncommitted dedup reservation is released. Otherwise 400 `CANNOT_CANCEL_AFTER_PIN`.
+Permission `markets.generate` + step-up. Body: `{ reason? }`. Allowed while the run (or, for `NEEDS_ATTENTION`, its failed step) is before `MARKET_PERSISTED`, i.e. before anything is pinned or submitted. A linked `PENDING` market is set to `CANCELLED`; an uncommitted dedup reservation is released. Otherwise 400 `CANNOT_CANCEL_AFTER_PIN`. The run must be idle: a live worker lease returns 409 `RUN_LEASED` (try again once it ends), and a run that changed since it was read returns 409 `RUN_STATE_CHANGED`. A successful cancel increments `fence`, so a worker holding an older claim cannot write over it.
 
 #### `POST /admin/generation-runs/:id/retry`
-Permission `markets.generate` + step-up. Resets a `NEEDS_ATTENTION` run to `lastError.step` with `attempts = 0` and resumes it in the background. 202 with the run. 400 `RUN_NOT_RETRYABLE` for any other state.
+Permission `markets.generate` + step-up. Resets a `NEEDS_ATTENTION` run to `lastError.step` with `attempts = 0` and resumes it in the background. 202 with the run. 400 `RUN_NOT_RETRYABLE` for any other state. Like cancel, retry applies only to an idle run (409 `RUN_LEASED` or `RUN_STATE_CHANGED`) and increments `fence`.
 
 ## Source Weight Sets (auth, admin, #223)
 

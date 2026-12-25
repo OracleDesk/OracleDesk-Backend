@@ -183,12 +183,35 @@ test('readTreasuryBudget mirrors the contract views', async () => {
     availableCapital: async () => 123n,
     getConfig: async () => ({ max_trade: 10n, max_market: 20n, max_daily: 30n }),
     dailyUsage: async () => ({ amount: 45n, day_start: 1_792_310_400n }),
+    liquidAndQueue: async () => ({ liquidRaw: 100n, queueReservedRaw: 40n }),
   }, T0);
   assert.equal(b.dailyRemainingRaw, 0n, 'never negative');
   assert.equal(b.dailyUsedRaw, 45n);
   assert.equal(b.dailyWindowStart.toISOString(), new Date(1_792_310_400_000).toISOString());
   assert.equal(b.dailyResetsAt.getTime() - b.dailyWindowStart.getTime(), 86_400_000);
   assert.equal(b.readAt, T0);
+});
+
+test('without accounting the budget is liquid minus queued, never available_capital (#478)', async () => {
+  const { readTreasuryBudget } = await import('../src/services/treasury-budget.service');
+  const reader = {
+    availableCapital: async (): Promise<bigint> => assert.fail('available_capital must not be read'),
+    getConfig: async () => ({ max_trade: 10n, max_market: 20n, max_daily: 30n }),
+    dailyUsage: async () => ({ amount: 0n, day_start: 1_792_310_400n }),
+    accounting: async (): Promise<never> => {
+      throw new Error('rpc');
+    },
+  };
+  const b = await readTreasuryBudget(
+    { ...reader, liquidAndQueue: async () => ({ liquidRaw: 9_000n, queueReservedRaw: 4_000n }) },
+    T0,
+  );
+  assert.equal(b.availableRaw, 5_000n);
+  assert.equal(b.bankrollRaw, 5_000n);
+  assert.equal(b.source, 'fallback');
+  assert.deepEqual(b.degraded, ['ACCOUNTING_FALLBACK']);
+
+  await assert.rejects(() => readTreasuryBudget(reader, T0), (err: any) => err.code === 'TREASURY_BUDGET_DEGRADED');
 });
 
 test('clampSize never returns negative or exceeds any limit (property test over random bigints)', async () => {

@@ -2,11 +2,10 @@ import type { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { writeAgentLog } from '../lib/agent-log';
 import { bindDetached } from '../lib/context';
-import { v4 as uuidv4 } from 'uuid';
-import type { JobRecord } from '../types';
 import { JobStatus } from '../types';
 import { sendSuccess, sendError, parsePagination, buildPaginationMeta } from '../utils/response.util';
-import { runMarketMakerCycle } from '../agents/market-maker.agent';
+import { startRun, advance } from '../services/market-saga.service';
+import { generationInProgress, runToGenerationJob } from '../services/generation-status';
 import { getRunningCycleId } from '../cron/ingestion.cron';
 import { generateMarketSchema, listMarketsSchema } from '../validators/market.validator';
 import { toContractCategory } from '../lib/categories';
@@ -24,9 +23,10 @@ import { AppError } from '../middlewares/error.middleware';
 import { assertAgentActive } from '../services/agent-controls.service';
 import { freshnessMeta } from '../lib/freshness';
 import { readIndexerState, type IndexerState } from '../services/indexer/state';
+import { buildMarketProvenance } from '../services/provenance.service';
+import { sha256Hex } from '../utils/hash.util';
+import { checkETagMatch } from '../utils/etag.util';
 
-
-const jobTracker: Map<string, JobRecord> = new Map();
 
 /** Adds the contract category and indexer freshness status (#10). BigInts are stringified by the app's JSON replacer. */
 function serializeMarket<T extends { category: MarketCategory }>(market: T, indexerStale = false) {
@@ -49,17 +49,6 @@ const marketDetailInclude = {
   },
   _count: { select: { trades: true, positions: true, reasoningTraces: true } },
 };
-
-// Prune completed/failed jobs older than 1 hour to prevent unbounded Map growth
-const JOB_RETENTION_MS = 60 * 60 * 1000;
-function pruneJobTracker(): void {
-  const cutoff = Date.now() - JOB_RETENTION_MS;
-  for (const [id, job] of jobTracker) {
-    if (job.completedAt && job.completedAt.getTime() < cutoff) {
-      jobTracker.delete(id);
-    }
-  }
-}
 
 export function buildMarketsWhere(query: {
   status?: string;
@@ -208,8 +197,8 @@ export async function getMarketByOnChainId(req: Request, res: Response): Promise
 
 /**
  * POST /markets/generate
- * Manually trigger one Market Maker Agent cycle.
- * Used for hackathon demos and testing.
+ * Starts one Market Maker generation as a saga run. The run row is the job:
+ * any replica can answer its status (GET /markets/generation-status/:jobId).
  * Requires auth.
  */
 export async function triggerMarketGeneration(
@@ -225,26 +214,21 @@ export async function triggerMarketGeneration(
   // A paused market maker answers 423 immediately instead of starting a job (#79).
   await assertAgentActive('MARKET_MAKER');
 
-  // Refuse if a cycle is already running in this process (#283).
+  // Cluster-wide guard: a non-terminal run on any replica or from cron blocks a new one.
+  const busy = await generationInProgress();
+  if (busy) {
+    sendError(res, 409, 'GENERATION_IN_PROGRESS', 'A generation cycle is already running', { runId: busy.runId });
+    return;
+  }
+
+  // Same-process cron guard for the monolith cron path (#283).
   const activeCycleId = getRunningCycleId();
   if (activeCycleId) {
     sendError(res, 409, 'GENERATION_IN_PROGRESS', 'A generation cycle is already running', { cycleId: activeCycleId });
     return;
   }
 
-  const jobId = uuidv4();
-
-  // Prune old jobs to keep memory bounded
-  pruneJobTracker();
-
-  // ── Register RUNNING job ─────────────────────────────────────
-
-  jobTracker.set(jobId, {
-    status: JobStatus.RUNNING,
-    startedAt: new Date(),
-  });
-
-  // ── Persist audit log ────────────────────────────────────────
+  const jobId = await startRun('admin', { inputs: { source: 'markets.generate' } });
 
   bindDetached(
     () =>
@@ -260,40 +244,10 @@ export async function triggerMarketGeneration(
       // Non-blocking
     });
 
-  // ── Run generation in background ─────────────────────────────
-
-  bindDetached(() => runMarketMakerCycle({ priority: 'admin' }), { jobId, kind: 'job' })
-    .then((result: any) => {
-      const existingJob = jobTracker.get(jobId);
-
-      if (!existingJob) {
-        return;
-      }
-
-      jobTracker.set(jobId, {
-        status: JobStatus.COMPLETED,
-        startedAt: existingJob.startedAt,
-        completedAt: new Date(),
-
-        marketId: result?.marketId,
-        onChainMarketId: result?.onChainMarketId ?? null,
-        question: result?.question,
-        category: result?.category,
-      });
-    })
-    .catch((err: Error) => {
-      const existingJob = jobTracker.get(jobId);
-
-      if (!existingJob) {
-        return;
-      }
-
-      jobTracker.set(jobId, {
-        status: JobStatus.FAILED,
-        startedAt: existingJob.startedAt,
-        completedAt: new Date(),
-        error: err.message,
-      });
+  // Advance in the background. A crash here is picked up by the resume sweep.
+  bindDetached(() => advance(jobId, { priority: 'admin' }), { jobId, kind: 'job' })
+    .catch(() => {
+      // Non-blocking: the run row stays non-terminal and resumeIncomplete advances it.
     });
 
   sendSuccess(
@@ -316,7 +270,7 @@ export async function triggerMarketGeneration(
 /**
  * GET /api/v1/markets/generation-status/:jobId
  *
- * Poll background job status.
+ * Reads the saga run row, so every replica answers the same way.
  */
 export async function getMarketGenerationStatus(
   req: Request,
@@ -324,58 +278,24 @@ export async function getMarketGenerationStatus(
 ): Promise<void> {
   const { jobId } = req.params;
 
-  if (!jobId || typeof jobId !== 'string') {
+  if (!jobId || typeof jobId !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(jobId)) {
     sendError(
       res,
       400,
       'INVALID_JOB_ID',
-      'jobId must be a non-empty string',
+      'jobId must be a valid generation job id',
     );
 
     return;
   }
 
-  // ── Check memory tracker ─────────────────────────────────────
-
-  const job = jobTracker.get(jobId);
-
-  if (job) {
-    const elapsedMs = job.completedAt
-      ? job.completedAt.getTime() - job.startedAt.getTime()
-      : Date.now() - job.startedAt.getTime();
-
-    sendSuccess(res, {
-      jobId,
-
-      status: job.status,
-
-      startedAt: job.startedAt,
-
-      completedAt: job.completedAt ?? null,
-
-      elapsedMs,
-
-      ...(job.marketId
-        ? {
-            marketId: job.marketId,
-            onChainMarketId: job.onChainMarketId ?? null,
-            question: job.question,
-            category: job.category,
-            marketUrl: `/api/v1/markets/${job.marketId}`,
-          }
-        : {}),
-
-      ...(job.error
-        ? {
-            error: job.error,
-          }
-        : {}),
-    });
-
+  const run = await prisma.marketGenerationRun.findUnique({ where: { id: jobId } });
+  if (run) {
+    sendSuccess(res, runToGenerationJob(run));
     return;
   }
 
-  // ── Check persisted DB logs ──────────────────────────────────
+  // ── Legacy jobs (in-memory tracker before this change) ───────
 
   const dbLog = await prisma.agentLog.findFirst({
     where: {
@@ -402,8 +322,6 @@ export async function getMarketGenerationStatus(
 
     return;
   }
-
-  // ── Job existed before restart ───────────────────────────────
 
   sendSuccess(res, {
     jobId,

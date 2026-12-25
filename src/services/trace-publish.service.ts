@@ -18,7 +18,7 @@ import { processPublication } from '../jobs/trace-publication.worker';
 import type { TraceAction } from '../lib/trace-actions';
 import { fetchVerifiedBytes, pinJson, prepareDocument } from './ipfs.service';
 import { anchorRefs } from './pin-ledger.service';
-import { commitTrace, publishTrace, revealTrace } from './chain.service';
+import { publishTrace } from './chain.service';
 import type { AgentScope } from './agent-controls.service';
 import { agentSigner } from './stellar/clients';
 import type { TraceVerification } from '../types';
@@ -31,7 +31,6 @@ import {
   createKek,
 } from './trace-crypto.service';
 import crypto from 'node:crypto';
-import { CreatedIdUnresolvedError, resolveCreatedId } from './stellar/created-ids';
 
 /**
  * Completion handler for `trace.publish` outbox rows (#35): links the landed
@@ -47,18 +46,7 @@ export async function handleTracePublishOutcome(
 ): Promise<void> {
   const traceId = row.refId;
   if (!traceId || outcome.status !== 'SUCCESS') return;
-  const trace = await ctx.tx.reasoningTrace.findUnique({ where: { id: traceId }, select: { market: { select: { onChainMarketId: true } }, agentWallet: true } });
-  const onChainTraceId = await resolveCreatedId('trace', {
-    confirmedTx: outcome.confirmedTx,
-    txHashes: [outcome.txHash, row.landedHash, row.hash].filter((hash): hash is string => Boolean(hash)),
-    db: ctx.tx,
-    match: { marketId: trace?.market?.onChainMarketId ?? undefined, agent: trace?.agentWallet ?? undefined },
-  });
-  if (onChainTraceId === null) throw new CreatedIdUnresolvedError('trace.publish', { outboxId: row.id, traceId });
-  if (outcome.value != null && BigInt(String(outcome.value)) !== onChainTraceId) {
-    logger.error({ outboxId: row.id, traceId, returnValue: String(outcome.value), eventId: onChainTraceId.toString() }, 'trace.publish return value disagrees with TracePublished event');
-    throw new CreatedIdUnresolvedError('trace.publish.mismatch', { outboxId: row.id, traceId });
-  }
+  const onChainTraceId = BigInt(String(outcome.value ?? '0'));
   await ctx.tx.reasoningTrace.updateMany({
     where: { id: traceId, onChainTraceId: null },
     data: {
@@ -77,36 +65,6 @@ export async function handleTracePublishOutcome(
 
 registerHandler('trace.publish', handleTracePublishOutcome);
 
-registerHandler('trace.commit', async (row, outcome, ctx) => {
-  if (!row.refId) return;
-  if (outcome.status !== 'SUCCESS') {
-    await ctx.tx.traceCommit.updateMany({ where: { traceId: row.refId }, data: { status: 'FAILED', outboxId: row.id } });
-    return;
-  }
-  await ctx.tx.traceCommit.updateMany({
-    where: { traceId: row.refId },
-    data: { commitId: BigInt(String(outcome.value)), status: 'COMMITTED', outboxId: row.id },
-  });
-});
-
-registerHandler('trace.reveal', async (row, outcome, ctx) => {
-  if (!row.refId) return;
-  if (outcome.status !== 'SUCCESS') {
-    await ctx.tx.traceCommit.updateMany({ where: { traceId: row.refId }, data: { status: 'COMMITTED', outboxId: row.id } });
-    return;
-  }
-  const traceId = BigInt(String(outcome.value));
-  await ctx.tx.traceCommit.updateMany({
-    where: { traceId: row.refId },
-    data: { status: 'REVEALED', revealTraceId: traceId, outboxId: row.id },
-  });
-  await ctx.tx.reasoningTrace.updateMany({ where: { id: row.refId, onChainTraceId: null }, data: { onChainTraceId: traceId, verified: true } });
-  await ctx.tx.tracePublication.updateMany({
-    where: { traceId: row.refId, status: { in: ['AWAITING_MARKET', 'READY', 'SUBMITTED'] } },
-    data: { status: 'CONFIRMED', confirmedAt: new Date(), lastError: null },
-  });
-});
-
 /**
  * Records that a trace must be published (#131). The row is durable: if
  * pinning, the market's on-chain creation, or the publish call isn't possible
@@ -114,7 +72,7 @@ registerHandler('trace.reveal', async (row, outcome, ctx) => {
  * best-effort pass runs in the background so the common case stays fast.
  */
 export async function enqueueTracePublication(
-  params: { traceId: string; payload: Record<string, unknown>; action: TraceAction; mode?: 'publish' | 'reveal' },
+  params: { traceId: string; payload: Record<string, unknown>; action: TraceAction },
   deps: { prisma?: any; processNow?: boolean } = {},
 ): Promise<{ id: string }> {
   const db = deps.prisma ?? prisma;
@@ -124,9 +82,8 @@ export async function enqueueTracePublication(
       traceId: params.traceId,
       action: params.action,
       payload: printable(params.payload) as Prisma.InputJsonValue,
-      mode: params.mode ?? 'publish',
     },
-    update: { mode: params.mode ?? 'publish' },
+    update: {},
   });
   if (deps.processNow ?? true) {
     void processPublication(row, { prisma: db }).catch((err) =>
@@ -239,7 +196,7 @@ export async function checkTraceAgainstRegistry(
  */
 export async function verifyTraceOnChain(
   traceId: string,
-): Promise<TraceVerification & { contentMode?: string | null; plaintextHash?: string | null }> {
+): Promise<TraceVerification & { contentMode?: string; plaintextHash?: string | null }> {
   const trace = (await prisma.reasoningTrace.findUnique({
     where: { id: traceId },
     select: {
@@ -247,10 +204,8 @@ export async function verifyTraceOnChain(
       onChainTraceId: true,
       traceHash: true,
       ipfsCid: true,
-      contentMode: true,
-      plaintextHash: true,
     },
-  })) as (TraceCheckInput & { onChainTraceId: bigint | null; contentMode: string | null; plaintextHash: string | null }) | null;
+  })) as (TraceCheckInput & { onChainTraceId: bigint | null }) | null;
   if (!trace) throw new AppError(404, 'TRACE_NOT_FOUND', 'Reasoning trace not found');
   if (trace.onChainTraceId === null) {
     throw new AppError(
